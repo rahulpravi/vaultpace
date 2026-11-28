@@ -41,6 +41,11 @@ jobs:
       - name: Clean Expo Prebuild (Generate native Android with plugins & ProGuard)
         run: npx expo prebuild --platform android --clean --no-install
 
+      - name: Ensure Compatible Android NDK & CMake
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+
       - name: Configure Safe Release Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -109,8 +114,7 @@ jobs:
 
       - name: Build Production Release APK with Gradle
         env:
-          _JAVA_OPTIONS: "-Xmx4096m -XX:+UseG1GC"
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -Dorg.gradle.daemon=false"
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3072m -Dorg.gradle.daemon=false"
         run: |
           cd android
           chmod +x gradlew
