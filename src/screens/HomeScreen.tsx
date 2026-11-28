@@ -16,8 +16,9 @@ import { TransactionRow } from '../components/domain/TransactionRow';
 import { BudgetProgressCard } from '../components/domain/BudgetProgressCard';
 import { AddTransactionModal } from '../components/domain/AddTransactionModal';
 import { BottomTabProps } from '../navigation/types';
-import { Transaction } from '../types';
+import { Transaction, DetectedPayment } from '../types';
 import { triggerHaptic } from '../utils/haptics';
+import { PendingReviewModal } from '../components/domain/PendingReviewModal';
 import {
   ShieldCheck,
   ArrowDownLeft,
@@ -37,6 +38,7 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
   const budgets = useStore((s) => s.budgets);
   const transactions = useStore((s) => s.transactions);
   const settings = useStore((s) => s.settings);
+  const pendingDetectedPayments = useStore((s) => s.pendingDetectedPayments);
   const getTotalNetWorthCents = useStore((s) => s.getTotalNetWorthCents);
   const deleteTransaction = useStore((s) => s.deleteTransaction);
   const toggleHideBalance = useStore((s) => s.toggleHideBalance);
@@ -44,6 +46,8 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
+  const [isPendingReviewOpen, setIsPendingReviewOpen] = useState(false);
+  const [pendingEditPayment, setPendingEditPayment] = useState<DetectedPayment | null>(null);
 
   const totalNetWorth = useMemo(() => getTotalNetWorthCents(), [accounts, getTotalNetWorthCents]);
 
@@ -180,6 +184,12 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
     setEditingTransaction(null);
   }, []);
 
+  const latestPendingPayment = useMemo(() => {
+    return pendingDetectedPayments && pendingDetectedPayments.length > 0
+      ? pendingDetectedPayments[0]
+      : null;
+  }, [pendingDetectedPayments]);
+
   const activeBudget = budgets[0];
 
   return (
@@ -221,6 +231,62 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
             </Text>
           </View>
         </View>
+
+        {/* =========================================================================
+            Smart Payment Detector Review Inbox Banner
+            ========================================================================= */}
+        {pendingDetectedPayments.length > 0 && (
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={() => {
+              triggerHaptic('light');
+              setIsPendingReviewOpen(true);
+            }}
+            style={[
+              styles.pendingBannerCard,
+              {
+                backgroundColor: isDark ? 'rgba(16, 185, 129, 0.12)' : '#ECFDF5',
+                borderColor: isDark ? 'rgba(16, 185, 129, 0.35)' : '#A7F3D0',
+              },
+            ]}
+          >
+            <View style={styles.pendingBannerLeft}>
+              <View style={[styles.pendingIconWrap, { backgroundColor: '#10B981' }]}>
+                <Coins size={16} color="#FFFFFF" strokeWidth={2.5} />
+              </View>
+              <View style={styles.pendingTextWrap}>
+                <View style={styles.pendingHeaderRow}>
+                  <Text style={[styles.pendingBannerTitle, { color: isDark ? '#FFFFFF' : '#065F46' }]}>
+                    {pendingDetectedPayments.length} Payment{pendingDetectedPayments.length > 1 ? 's' : ''} Detected
+                  </Text>
+                  <View style={[styles.pendingPill, { backgroundColor: '#10B981' }]}>
+                    <Text style={styles.pendingPillText}>Action Needed</Text>
+                  </View>
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.pendingBannerSubtitle, { color: isDark ? '#A7F3D0' : '#047857' }]}
+                >
+                  {latestPendingPayment
+                    ? `${latestPendingPayment.merchant} • ${
+                        settings.is_balance_hidden
+                          ? '••••••'
+                          : formatCurrency(
+                              Math.round(latestPendingPayment.amount * 100),
+                              settings.default_currency
+                            )
+                      }`
+                    : 'Tap to review and add to ledger'}
+                </Text>
+              </View>
+            </View>
+
+            <View style={[styles.pendingReviewBtn, { backgroundColor: '#10B981' }]}>
+              <Text style={styles.pendingReviewBtnText}>Review</Text>
+              <ArrowRight size={13} color="#FFFFFF" strokeWidth={2.5} />
+            </View>
+          </TouchableOpacity>
+        )}
 
         {/* =========================================================================
             Top Net Worth Summary / Active Wallet Balance
@@ -446,9 +512,28 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
 
       {/* Unified Add / Edit Transaction Modal */}
       <AddTransactionModal
-        visible={isAddModalOpen || Boolean(editingTransaction)}
+        visible={isAddModalOpen || Boolean(editingTransaction) || Boolean(pendingEditPayment)}
         initialTransaction={editingTransaction}
-        onClose={handleCloseAddModal}
+        initialType={pendingEditPayment?.type || 'expense'}
+        initialAmount={pendingEditPayment?.amount}
+        initialNotes={pendingEditPayment?.merchant}
+        initialBankHint={pendingEditPayment?.bankHint}
+        pendingId={pendingEditPayment?.id}
+        onClose={() => {
+          handleCloseAddModal();
+          setPendingEditPayment(null);
+        }}
+      />
+
+      {/* Pending Payments Review Inbox Modal */}
+      <PendingReviewModal
+        visible={isPendingReviewOpen}
+        onClose={() => setIsPendingReviewOpen(false)}
+        onOpenEditModal={(payment) => {
+          setIsPendingReviewOpen(false);
+          setEditingTransaction(null);
+          setPendingEditPayment(payment);
+        }}
       />
     </View>
   );
@@ -664,5 +749,72 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
     marginTop: 2,
+  },
+  pendingBannerCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 18,
+    borderWidth: 1.5,
+    marginBottom: 16,
+    gap: 10,
+  },
+  pendingBannerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+  },
+  pendingIconWrap: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pendingTextWrap: {
+    flex: 1,
+  },
+  pendingHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 3,
+  },
+  pendingBannerTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  pendingPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  pendingPillText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+    textTransform: 'uppercase',
+  },
+  pendingBannerSubtitle: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  pendingReviewBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 12,
+  },
+  pendingReviewBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

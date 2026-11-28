@@ -54,6 +54,12 @@ import { CalendarDatePickerModal } from '../common/CalendarDatePickerModal';
 import { ContactPickerModal } from './ContactPickerModal';
 import { DebtMessageModal, DebtMessageConfig } from './DebtMessageModal';
 import { getCategoryIconComponent } from '../../utils/categoryIcons';
+import {
+  PaymentDetectorNative,
+  learnMerchantMapping,
+  autoMatchCategoryAndWallet,
+} from '../../services/paymentDetectorService';
+import { syncWidgetsFromStore } from '../../widgets/widgetSync';
 
 interface AddTransactionModalProps {
   visible: boolean;
@@ -61,6 +67,10 @@ interface AddTransactionModalProps {
   initialTransaction?: Transaction | null;
   initialContactName?: string;
   initialContactPhone?: string;
+  initialAmount?: string | number;
+  initialNotes?: string;
+  initialBankHint?: string;
+  pendingId?: string;
   onClose: () => void;
 }
 
@@ -70,6 +80,10 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
   initialTransaction = null,
   initialContactName = '',
   initialContactPhone = '',
+  initialAmount,
+  initialNotes,
+  initialBankHint,
+  pendingId,
   onClose,
 }) => {
   const { colors } = useAppTheme();
@@ -170,8 +184,8 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
       } else {
         const activeType = initialType || 'expense';
         setType(activeType);
-        setAmountStr('');
-        setNotes('');
+        setAmountStr(initialAmount ? initialAmount.toString() : '');
+        setNotes(initialNotes || '');
         setContactName(initialContactName || '');
         setContactPhone(initialContactPhone || '');
         setDueDate('');
@@ -182,10 +196,46 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
         setActivePicker(null);
         setSavedDebtMessageConfig(null);
         Keyboard.dismiss();
-        setSelectedCategoryId(getDefaultCategoryIdForType(activeType));
+
+        if (initialNotes || initialBankHint) {
+          autoMatchCategoryAndWallet(
+            initialNotes || '',
+            initialBankHint || '',
+            activeType === 'income' ? 'income' : 'expense',
+            categories,
+            userAccounts
+          ).then(({ categoryId, walletId }) => {
+            if (categoryId) setSelectedCategoryId(categoryId);
+            if (walletId && userAccounts.some((a) => a.id === walletId)) {
+              setSelectedAccountId(walletId);
+            }
+          });
+        } else {
+          setSelectedCategoryId(getDefaultCategoryIdForType(activeType));
+        }
       }
     }
-  }, [visible, initialType, initialTransaction, initialContactName, initialContactPhone, todayStr]);
+  }, [
+    visible,
+    initialType,
+    initialTransaction,
+    initialContactName,
+    initialContactPhone,
+    initialAmount,
+    initialNotes,
+    initialBankHint,
+    todayStr,
+    categories,
+    userAccounts,
+  ]);
+
+  // Synchronize active mode/tab if incoming widget deep link changes initialType while modal is open
+  useEffect(() => {
+    if (visible && !initialTransaction && initialType) {
+      setType(initialType);
+      setSelectedCategoryId(getDefaultCategoryIdForType(initialType));
+    }
+  }, [visible, initialType, initialTransaction]);
 
   // Synchronize default accounts if userAccounts change
   useEffect(() => {
@@ -370,6 +420,16 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
         is_recurring: isRecurring,
         recurring_frequency: isRecurring ? 'monthly' : undefined,
       });
+
+      // Cleanup pending item from detector queue & learn mapping
+      if (pendingId) {
+        PaymentDetectorNative.removePendingItem(pendingId);
+        useStore.getState().removePendingDetectedPayment(pendingId);
+        if (notes.trim() && finalCategoryId && selectedAccountId) {
+          learnMerchantMapping(notes.trim(), finalCategoryId, selectedAccountId);
+        }
+        syncWidgetsFromStore(useStore.getState());
+      }
 
       triggerHaptic('success');
 

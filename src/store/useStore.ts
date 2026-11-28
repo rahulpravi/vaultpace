@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Appearance } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
   Account,
@@ -8,8 +9,10 @@ import {
   Category,
   Transaction,
   UserSettings,
+  DetectedPayment,
 } from '../types';
 import { evaluateMathExpression } from '../utils/calculator';
+import { syncWidgetsFromStore } from '../widgets/widgetSync';
 
 const SECURITY_PIN_STORAGE_KEY = 'vaultpace.security_pin';
 
@@ -153,6 +156,19 @@ export const DEFAULT_CATEGORY_LIMITS: Record<string, number> = {
 
 export const DEFAULT_TRANSACTIONS: Transaction[] = [];
 
+export const DEFAULT_ALLOWED_PACKAGES = [
+  'com.google.android.apps.nbu.paisa.user', // GPay
+  'com.phonepe.app', // PhonePe
+  'net.one97.paytm', // Paytm
+  'in.org.npci.upiapp', // BHIM
+  'com.dreamplug.androidapp', // CRED
+  'org.onebanc.slice', // Slice
+  'in.amazon.mShop.android.shopping', // Amazon Pay
+  'com.google.android.apps.messaging', // Google Messages
+  'com.samsung.android.messaging', // Samsung Messages
+  'com.android.mms', // Default SMS
+];
+
 export const DEFAULT_SETTINGS: UserSettings = {
   theme_mode: 'light',
   accent_color: 'emerald',
@@ -164,7 +180,11 @@ export const DEFAULT_SETTINGS: UserSettings = {
   notifications_enabled: true,
   haptics_enabled: true,
   is_balance_hidden: false,
+  mask_widget_balances: true,
   auto_lock_interval: 'immediate',
+  payment_detector_enabled: false,
+  payment_detector_mask_lockscreen: false,
+  payment_detector_allowed_packages: DEFAULT_ALLOWED_PACKAGES,
 };
 
 function calculateBalances(accounts: Account[], transactions: Transaction[]): Account[] {
@@ -328,6 +348,11 @@ interface TrackerStore {
   // First-launch security onboarding
   hasCompletedOnboarding: boolean;
   completeOnboarding: () => void;
+
+  // Smart Payment Detector Queue
+  pendingDetectedPayments: DetectedPayment[];
+  setPendingDetectedPayments: (items: DetectedPayment[]) => void;
+  removePendingDetectedPayment: (id: string) => void;
 }
 
 export const useStore = create<TrackerStore>()(
@@ -341,6 +366,17 @@ export const useStore = create<TrackerStore>()(
       categoryLimits: DEFAULT_CATEGORY_LIMITS,
       isAppLocked: false,
       hasCompletedOnboarding: false,
+      pendingDetectedPayments: [],
+
+      setPendingDetectedPayments: (items: DetectedPayment[]) => {
+        set({ pendingDetectedPayments: items });
+      },
+
+      removePendingDetectedPayment: (id: string) => {
+        set((state) => ({
+          pendingDetectedPayments: state.pendingDetectedPayments.filter((p) => p.id !== id),
+        }));
+      },
 
       completeOnboarding: () => {
         set({ hasCompletedOnboarding: true });
@@ -1011,10 +1047,39 @@ export const useStore = create<TrackerStore>()(
             state.processRecurringTransactions();
           }, 200);
         }
+
+        if (state) {
+          setTimeout(() => {
+            syncWidgetsFromStore(state);
+          }, 400);
+        }
       },
     }
   )
 );
+
+// Auto-synchronize Android home screen widgets whenever transactions, wallets, debts, theme, or settings change
+useStore.subscribe((state, prevState) => {
+  if (
+    state.transactions !== prevState.transactions ||
+    state.accounts !== prevState.accounts ||
+    state.budgets !== prevState.budgets ||
+    state.settings?.default_currency !== prevState.settings?.default_currency ||
+    state.settings?.mask_widget_balances !== prevState.settings?.mask_widget_balances ||
+    state.settings?.theme_mode !== prevState.settings?.theme_mode ||
+    state.settings?.accent_color !== prevState.settings?.accent_color
+  ) {
+    syncWidgetsFromStore(state);
+  }
+});
+
+// Immediately re-sync widgets when system appearance flips while set to 'system'
+Appearance.addChangeListener(() => {
+  const state = useStore.getState();
+  if (state.settings?.theme_mode === 'system') {
+    syncWidgetsFromStore(state);
+  }
+});
 
 // Cached NumberFormat instances to prevent garbage collection spikes
 const numberFormatterCache: Record<string, Intl.NumberFormat> = {};

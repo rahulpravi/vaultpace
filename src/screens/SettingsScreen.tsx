@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,12 +9,15 @@ import {
   StyleSheet,
   Share,
   StatusBar,
+  Platform,
+  AppState,
+  Modal,
 } from 'react-native';
 import { showAlert } from '../store/useAlertStore';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppTheme } from '../theme/useTheme';
 import { ACCENT_PALETTES } from '../theme/colors';
-import { useStore } from '../store/useStore';
+import { useStore, DEFAULT_ALLOWED_PACKAGES } from '../store/useStore';
 import { ThemeMode, AccentColor, AutoLockInterval } from '../types';
 import { BottomTabProps } from '../navigation/types';
 import { triggerHaptic } from '../utils/haptics';
@@ -31,6 +34,8 @@ import {
   RotateCcw,
   HelpCircle,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Lock,
   Vibrate,
   Globe,
@@ -43,11 +48,78 @@ import {
   Tag,
   Plus,
   Clock,
+  LayoutGrid,
+  RefreshCw,
+  EyeOff,
+  Bell,
+  CheckCircle2,
+  AlertCircle,
+  ExternalLink,
+  ShieldAlert,
+  Sparkles,
+  BatteryCharging,
+  Info,
+  X,
 } from 'lucide-react-native';
 import { AddCategoryModal } from '../components/domain/AddCategoryModal';
+import { syncWidgetsFromStore } from '../widgets/widgetSync';
+import {
+  PaymentDetectorNative,
+  syncPaymentDetectorConfig,
+} from '../services/paymentDetectorService';
+
+const WHITELIST_APPS = [
+  { id: 'gpay', label: 'Google Pay', pkg: 'com.google.android.apps.nbu.paisa.user', iconColor: '#4285F4' },
+  { id: 'phonepe', label: 'PhonePe', pkg: 'com.phonepe.app', iconColor: '#5F259F' },
+  { id: 'paytm', label: 'Paytm', pkg: 'net.one97.paytm', iconColor: '#00BAF2' },
+  { id: 'bhim', label: 'BHIM UPI', pkg: 'in.org.npci.upiapp', iconColor: '#00843D' },
+  { id: 'cred', label: 'CRED', pkg: 'com.dreamplug.androidapp', iconColor: '#1A1A1A' },
+  { id: 'slice', label: 'Slice', pkg: 'org.onebanc.slice', iconColor: '#673AB7' },
+  { id: 'amazon', label: 'Amazon Pay', pkg: 'in.amazon.mShop.android.shopping', iconColor: '#FF9900' },
+  {
+    id: 'sms',
+    label: 'SMS Bank Alerts',
+    pkg: 'com.google.android.apps.messaging',
+    additionalPkgs: ['com.samsung.android.messaging', 'com.android.mms'],
+    iconColor: '#0284C7',
+  },
+];
+
+const SIMULATOR_PRESETS = [
+  {
+    title: 'Google Pay',
+    merchant: 'Starbucks Coffee',
+    text: 'Paid ₹350 to Starbucks Coffee via UPI',
+    pkg: 'com.google.android.apps.nbu.paisa.user',
+  },
+  {
+    title: 'PhonePe',
+    merchant: 'Rahul Sharma (Received)',
+    text: 'Received ₹2,500 from Rahul Sharma via UPI. Ref UTR 412345678901',
+    pkg: 'com.phonepe.app',
+  },
+  {
+    title: 'HDFC Bank SMS',
+    merchant: 'Swiggy',
+    text: 'Dear Customer, INR 1299.00 debited from a/c **4321 on 28-Nov-26 at Swiggy. UPI Ref 987654321012',
+    pkg: 'com.google.android.apps.messaging',
+  },
+  {
+    title: 'Paytm',
+    merchant: 'Sharma General Store',
+    text: 'Paid ₹180 to Sharma General Store',
+    pkg: 'net.one97.paytm',
+  },
+  {
+    title: 'Slice',
+    merchant: 'Uber Ride',
+    text: 'Spent ₹550 at Uber with Slice Card',
+    pkg: 'org.onebanc.slice',
+  },
+];
 
 const AUTO_LOCK_OPTIONS: { key: AutoLockInterval; label: string }[] = [
-  { key: 'immediate', label: 'Immediate' },
+  { key: 'immediate', label: 'Instant' },
   { key: '1m', label: '1 Min' },
   { key: '5m', label: '5 Min' },
   { key: 'off', label: 'Off' },
@@ -85,7 +157,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
     title: '',
     subtitle: '',
     actionType: 'primary',
-    onSuccess: () => {},
+    onSuccess: () => { },
   });
 
   const handleToggleBiometrics = async (val: boolean) => {
@@ -367,9 +439,8 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
       for (const t of transactions) {
         const acc = accounts.find((a) => a.id === t.account_id)?.name || '';
         const cat = categories.find((c) => c.id === t.category_id)?.name || '';
-        csv += `"${t.id}","${t.transaction_date}","${t.transaction_time || ''}","${
-          t.transaction_type
-        }",${t.amount},"${acc}","${cat}","${t.notes || ''}"\n`;
+        csv += `"${t.id}","${t.transaction_date}","${t.transaction_time || ''}","${t.transaction_type
+          }",${t.amount},"${acc}","${cat}","${t.notes || ''}"\n`;
       }
 
       await Share.share({
@@ -443,6 +514,138 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
     { code: 'JPY', label: 'JPY (¥) - Japanese Yen' },
   ];
 
+  const handleToggleWidgetPrivacy = useCallback(
+    (val: boolean) => {
+      triggerHaptic('selection');
+      updateSettings({ mask_widget_balances: val });
+    },
+    [updateSettings]
+  );
+
+  const handleRefreshWidgets = useCallback(async () => {
+    triggerHaptic('medium');
+    try {
+      await syncWidgetsFromStore(useStore.getState());
+      showAlert({
+        type: 'success',
+        title: 'Widgets Synchronized',
+        message: 'VaultPace home screen widgets updated successfully.',
+      });
+    } catch {
+      showAlert({
+        type: 'error',
+        title: 'Sync Failed',
+        message: 'Could not refresh home screen widgets.',
+      });
+    }
+  }, []);
+
+  // Smart Payment Detector State & Handlers (Android Only)
+  const [hasNotificationAccess, setHasNotificationAccess] = useState(false);
+  const [isSideloadGuideExpanded, setIsSideloadGuideExpanded] = useState(false);
+  const [isSimulatorModalOpen, setIsSimulatorModalOpen] = useState(false);
+
+  const checkAccessPermission = useCallback(async () => {
+    if (Platform.OS === 'android') {
+      const granted = await PaymentDetectorNative.isNotificationAccessGranted();
+      setHasNotificationAccess(granted);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkAccessPermission();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        checkAccessPermission();
+      }
+    });
+    return () => sub.remove();
+  }, [checkAccessPermission]);
+
+  const handleTogglePaymentDetector = useCallback(async (val: boolean) => {
+    triggerHaptic('selection');
+    if (val) {
+      const granted = await PaymentDetectorNative.isNotificationAccessGranted();
+      setHasNotificationAccess(granted);
+      if (!granted) {
+        showAlert({
+          type: 'warning',
+          title: 'Notification Access Required',
+          message:
+            'VaultPace requires Notification Listener access to detect payments from your banking apps. It runs 100% on-device with zero network access.',
+          buttons: [
+            { text: 'Later', style: 'cancel' },
+            {
+              text: 'Open Settings',
+              style: 'default',
+              onPress: () => {
+                PaymentDetectorNative.openNotificationAccessSettings();
+              },
+            },
+          ],
+        });
+      }
+      updateSettings({ payment_detector_enabled: true });
+    } else {
+      updateSettings({ payment_detector_enabled: false });
+    }
+    syncPaymentDetectorConfig().catch(() => {});
+  }, [updateSettings]);
+
+  const handleToggleLockscreenMask = useCallback((val: boolean) => {
+    triggerHaptic('selection');
+    updateSettings({ payment_detector_mask_lockscreen: val });
+    syncPaymentDetectorConfig().catch(() => {});
+  }, [updateSettings]);
+
+  const handleToggleAllowedPackage = useCallback((appItem: typeof WHITELIST_APPS[0]) => {
+    triggerHaptic('selection');
+    const current = settings.payment_detector_allowed_packages || DEFAULT_ALLOWED_PACKAGES;
+    const pkgsToToggle = [appItem.pkg, ...(appItem.additionalPkgs || [])];
+    const isCurrentlyAllowed = current.includes(appItem.pkg);
+
+    let updated: string[];
+    if (isCurrentlyAllowed) {
+      updated = current.filter((p) => !pkgsToToggle.includes(p));
+    } else {
+      updated = Array.from(new Set([...current, ...pkgsToToggle]));
+    }
+
+    updateSettings({ payment_detector_allowed_packages: updated });
+    syncPaymentDetectorConfig().catch(() => {});
+  }, [settings.payment_detector_allowed_packages, updateSettings]);
+
+  const handleSimulateAlert = useCallback(async (preset: typeof SIMULATOR_PRESETS[0]) => {
+    setIsSimulatorModalOpen(false);
+    triggerHaptic('medium');
+    try {
+      const ok = await PaymentDetectorNative.simulateTestNotification(
+        preset.title,
+        preset.text,
+        preset.pkg
+      );
+      if (ok) {
+        showAlert({
+          type: 'success',
+          title: 'Simulated Payment Alert',
+          message: `Dispatched test notification from ${preset.title}. Check your device notifications or the Home review banner.`,
+        });
+      } else {
+        showAlert({
+          type: 'warning',
+          title: 'Simulation Dispatched',
+          message: 'Simulated alert was triggered. Ensure the detector is enabled and notifications are allowed.',
+        });
+      }
+    } catch {
+      showAlert({
+        type: 'error',
+        title: 'Simulation Failed',
+        message: 'Could not send test notification.',
+      });
+    }
+  }, []);
+
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
       <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
@@ -480,20 +683,20 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             { backgroundColor: colors.surface, borderColor: colors.border },
           ]}
         >
-          <View style={styles.helpLeft}>
-            <View style={[styles.helpIconWrap, { backgroundColor: colors.accentLight }]}>
-              <HelpCircle size={22} color={colors.accent} />
-            </View>
-            <View>
-              <Text style={[styles.helpTitle, { color: colors.text }]}>
-                Help, Support & Contact
-              </Text>
-              <Text style={[styles.helpDesc, { color: colors.textMuted }]}>
-                Interactive FAQ, guides & developer contact
-              </Text>
-            </View>
+          <View style={styles.helpIconWrap}>
+            <HelpCircle size={22} color={colors.accent} />
           </View>
-          <ChevronRight size={18} color={colors.textMuted} />
+          <View style={styles.rowCenter}>
+            <Text style={[styles.helpTitle, { color: colors.text }]}>
+              Help, Support & Contact
+            </Text>
+            <Text style={[styles.helpDesc, { color: colors.textMuted }]}>
+              Interactive FAQ, guides & developer contact
+            </Text>
+          </View>
+          <View style={styles.rowRight}>
+            <ChevronRight size={18} color={colors.textMuted} />
+          </View>
         </TouchableOpacity>
 
         {/* =========================================================================
@@ -509,19 +712,20 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             ]}
           >
             {/* Theme Selector */}
-            <View style={styles.cardRow}>
-              <View>
+            <View style={styles.settingsRow}>
+              <View style={styles.rowCenter}>
                 <Text style={[styles.rowTitle, { color: colors.text }]}>Display Mode</Text>
                 <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
                   {settings.theme_mode.toUpperCase()} MODE
                 </Text>
               </View>
 
-              <View style={[styles.themePills, { backgroundColor: colors.surfaceSubtle }]}>
+              <View style={[styles.themePills, { backgroundColor: colors.surfaceSubtle, flexShrink: 0 }]}>
                 <TouchableOpacity
                   onPress={() => {
                     triggerHaptic('selection');
                     updateSettings({ theme_mode: 'light' });
+                    syncWidgetsFromStore(useStore.getState()).catch(() => {});
                   }}
                   style={[
                     styles.themePillBtn,
@@ -549,6 +753,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                   onPress={() => {
                     triggerHaptic('selection');
                     updateSettings({ theme_mode: 'dark' });
+                    syncWidgetsFromStore(useStore.getState()).catch(() => {});
                   }}
                   style={[
                     styles.themePillBtn,
@@ -576,6 +781,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                   onPress={() => {
                     triggerHaptic('selection');
                     updateSettings({ theme_mode: 'system' });
+                    syncWidgetsFromStore(useStore.getState()).catch(() => {});
                   }}
                   style={[
                     styles.themePillBtn,
@@ -714,33 +920,35 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
               { backgroundColor: colors.surface, borderColor: colors.border },
             ]}
           >
-            <View style={styles.cardRow}>
-              <View style={styles.iconWithLabel}>
+            <View style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <Tag size={20} color={colors.accent} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.rowTitle, { color: colors.text }]}>Custom Categories</Text>
-                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
-                    {categories.length} total categories ({categories.filter((c) => !c.is_default).length} custom)
-                  </Text>
-                </View>
+              </View>
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>Custom Categories</Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  {categories.length} total categories ({categories.filter((c) => !c.is_default).length} custom)
+                </Text>
               </View>
 
-              <TouchableOpacity
-                activeOpacity={0.7}
-                onPress={() => {
-                  triggerHaptic('light');
-                  setIsAddCategoryModalOpen(true);
-                }}
-                style={[
-                  styles.categoryActionBtn,
-                  { backgroundColor: colors.accentLight, borderColor: colors.accent + '30' },
-                ]}
-              >
-                <Plus size={13} color={colors.accent} strokeWidth={2.5} />
-                <Text style={[styles.categoryActionBtnText, { color: colors.accent }]}>
-                  + Add Category
-                </Text>
-              </TouchableOpacity>
+              <View style={styles.rowRight}>
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => {
+                    triggerHaptic('light');
+                    setIsAddCategoryModalOpen(true);
+                  }}
+                  style={[
+                    styles.categoryActionBtn,
+                    { backgroundColor: colors.accentLight, borderColor: colors.accent + '30' },
+                  ]}
+                >
+                  <Plus size={13} color={colors.accent} strokeWidth={2.5} />
+                  <Text style={[styles.categoryActionBtnText, { color: colors.accent }]}>
+                    Add Category
+                  </Text>
+                </TouchableOpacity>
+              </View>
             </View>
           </View>
         </View>
@@ -760,39 +968,54 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             ]}
           >
             {/* Biometric Lock Toggle */}
-            <View style={styles.cardRow}>
-              <View style={styles.iconWithLabel}>
+            <View style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <Fingerprint size={20} color={colors.accent} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.rowTitle, { color: colors.text }]}>Biometric Lock</Text>
-                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
-                    Unlock with Face ID / Fingerprint on launch
-                  </Text>
-                </View>
               </View>
-              <Switch
-                value={settings.biometrics_enabled}
-                onValueChange={handleToggleBiometrics}
-                trackColor={{ false: colors.surfaceSubtle, true: colors.accent }}
-              />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>Biometric Lock</Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Unlock with Face ID / Fingerprint on launch
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <Switch
+                  value={settings.biometrics_enabled}
+                  onValueChange={handleToggleBiometrics}
+                  trackColor={{
+                    false: isDark ? '#334155' : '#CBD5E1',
+                    true: colors.accent,
+                  }}
+                  thumbColor={
+                    Platform.OS === 'android'
+                      ? settings.biometrics_enabled
+                        ? colors.onAccent || '#FFFFFF'
+                        : isDark
+                          ? '#64748B'
+                          : '#FFFFFF'
+                      : undefined
+                  }
+                  ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                />
+              </View>
             </View>
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Custom PIN Lock */}
-            <TouchableOpacity onPress={handlePinAction} style={styles.actionRow}>
-              <View style={styles.actionLeft}>
+            <TouchableOpacity onPress={handlePinAction} style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <KeyRound size={20} color={colors.accent} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>Custom PIN Lock</Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    {settings.pin_lock_enabled
-                      ? '4-Digit PIN is active • Tap to change or remove'
-                      : 'Set up scrambled numeric PIN keypad lock'}
-                  </Text>
-                </View>
               </View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>Custom PIN Lock</Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  {settings.pin_lock_enabled
+                    ? '4-Digit PIN is active • Tap to change or remove'
+                    : 'Set up scrambled numeric PIN keypad lock'}
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
                 <Text
                   style={{
                     fontSize: 12,
@@ -809,32 +1032,34 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Immediate Lock Vault Button */}
-            <TouchableOpacity onPress={handleLockNow} style={styles.actionRow}>
-              <View style={styles.actionLeft}>
+            <TouchableOpacity onPress={handleLockNow} style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <Lock size={18} color={colors.accent} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>Lock Vault Now</Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Instantly activate lock screen to test security
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>Lock Vault Now</Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Instantly activate lock screen to test security
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Auto-Lock Vault */}
             <View>
-              <View style={styles.cardRow}>
-                <View style={styles.iconWithLabel}>
+              <View style={styles.settingsRow}>
+                <View style={styles.rowIconWrap}>
                   <Clock size={18} color={colors.accent} />
-                  <View style={{ flex: 1, paddingRight: 8 }}>
-                    <Text style={[styles.rowTitle, { color: colors.text }]}>Auto-Lock Vault</Text>
-                    <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
-                      Lock app when minimized or sent to background
-                    </Text>
-                  </View>
+                </View>
+                <View style={styles.rowCenter}>
+                  <Text style={[styles.rowTitle, { color: colors.text }]}>Auto-Lock Vault</Text>
+                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                    Lock app when minimized or sent to background
+                  </Text>
                 </View>
               </View>
 
@@ -855,7 +1080,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                       }}
                       style={[
                         styles.themePillBtn,
-                        { flex: 1, justifyContent: 'center' },
+                        { flex: 1, justifyContent: 'center', paddingHorizontal: 4 },
                         isSelected && [
                           styles.themePillActive,
                           { backgroundColor: colors.surface },
@@ -863,6 +1088,9 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                       ]}
                     >
                       <Text
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.8}
                         style={[
                           styles.themePillText,
                           { color: isSelected ? colors.text : colors.textMuted },
@@ -879,27 +1107,468 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Haptic tactile feedback */}
-            <View style={styles.cardRow}>
-              <View style={styles.iconWithLabel}>
+            <View style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <Vibrate size={18} color={colors.accent} />
-                <View>
-                  <Text style={[styles.rowTitle, { color: colors.text }]}>Haptic Feedback</Text>
-                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
-                    Tactile vibration on keypad presses and navigation
-                  </Text>
-                </View>
               </View>
-              <Switch
-                value={settings.haptics_enabled}
-                onValueChange={(val) => {
-                  triggerHaptic('selection');
-                  updateSettings({ haptics_enabled: val });
-                }}
-                trackColor={{ false: colors.surfaceSubtle, true: colors.accent }}
-              />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>Haptic Feedback</Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Tactile vibration on keypad presses and navigation
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <Switch
+                  value={settings.haptics_enabled}
+                  onValueChange={(val) => {
+                    triggerHaptic('selection');
+                    updateSettings({ haptics_enabled: val });
+                  }}
+                  trackColor={{
+                    false: isDark ? '#334155' : '#CBD5E1',
+                    true: colors.accent,
+                  }}
+                  thumbColor={
+                    Platform.OS === 'android'
+                      ? settings.haptics_enabled
+                        ? colors.onAccent || '#FFFFFF'
+                        : isDark
+                          ? '#64748B'
+                          : '#FFFFFF'
+                      : undefined
+                  }
+                  ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                />
+              </View>
             </View>
           </View>
         </View>
+
+        {/* =========================================================================
+            Android Home Screen Widgets
+            ========================================================================= */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: colors.textMuted }]}>
+            HOME SCREEN WIDGETS
+          </Text>
+
+          <View
+            style={[
+              styles.cardBox,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+            ]}
+          >
+            {/* Mask Widget Balances by Default Toggle */}
+            <View style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
+                <EyeOff size={20} color={colors.accent} />
+              </View>
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  Mask Widget Balances by Default
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Hide net worth & amounts on Android home screen until tapped
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <Switch
+                  value={settings.mask_widget_balances !== false}
+                  onValueChange={handleToggleWidgetPrivacy}
+                  trackColor={{
+                    false: isDark ? '#334155' : '#CBD5E1',
+                    true: colors.accent,
+                  }}
+                  thumbColor={
+                    Platform.OS === 'android'
+                      ? settings.mask_widget_balances !== false
+                        ? colors.onAccent || '#FFFFFF'
+                        : isDark
+                          ? '#64748B'
+                          : '#FFFFFF'
+                      : undefined
+                  }
+                  ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                />
+              </View>
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+            {/* Refresh Home Widgets Manual Sync Button */}
+            <TouchableOpacity onPress={handleRefreshWidgets} style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
+                <RefreshCw size={18} color={colors.accent} />
+              </View>
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  Refresh Home Widgets
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Instantly push latest balances & monthly caps to home screen
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {/* =========================================================================
+            Smart Payment Detector (100% Offline-First) — Android Only
+            ========================================================================= */}
+        {Platform.OS === 'android' && (
+          <View style={styles.section}>
+            <View style={styles.sectionTitleRow}>
+              <Text style={[styles.sectionTitle, { color: colors.textMuted }]}>
+                SMART PAYMENT DETECTOR
+              </Text>
+              <View
+                style={[
+                  styles.detectorStatusBadge,
+                  {
+                    backgroundColor: !settings.payment_detector_enabled
+                      ? isDark
+                        ? '#1E293B'
+                        : '#F1F5F9'
+                      : hasNotificationAccess
+                      ? isDark
+                        ? 'rgba(16, 185, 129, 0.15)'
+                        : '#ECFDF5'
+                      : isDark
+                      ? 'rgba(245, 158, 11, 0.15)'
+                      : '#FFFBEB',
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.statusDot,
+                    {
+                      backgroundColor: !settings.payment_detector_enabled
+                        ? '#94A3B8'
+                        : hasNotificationAccess
+                        ? '#10B981'
+                        : '#F59E0B',
+                    },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.detectorStatusText,
+                    {
+                      color: !settings.payment_detector_enabled
+                        ? colors.textMuted
+                        : hasNotificationAccess
+                        ? '#10B981'
+                        : '#F59E0B',
+                    },
+                  ]}
+                >
+                  {!settings.payment_detector_enabled
+                    ? 'Disabled'
+                    : hasNotificationAccess
+                    ? 'Active & Listening'
+                    : 'Permission Needed'}
+                </Text>
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.cardBox,
+                { backgroundColor: colors.surface, borderColor: colors.border },
+              ]}
+            >
+              {/* Master Switch */}
+              <View style={styles.settingsRow}>
+                <View style={styles.rowIconWrap}>
+                  <Bell size={20} color={colors.accent} />
+                </View>
+                <View style={styles.rowCenter}>
+                  <Text style={[styles.rowTitle, { color: colors.text }]}>
+                    Automatic Payment Detector
+                  </Text>
+                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                    100% offline-first • Detects UPI & SMS payments in background
+                  </Text>
+                </View>
+                <View style={styles.rowRight}>
+                  <Switch
+                    value={Boolean(settings.payment_detector_enabled)}
+                    onValueChange={handleTogglePaymentDetector}
+                    trackColor={{
+                      false: isDark ? '#334155' : '#CBD5E1',
+                      true: colors.accent,
+                    }}
+                    thumbColor={
+                      Platform.OS === 'android'
+                        ? settings.payment_detector_enabled
+                          ? colors.onAccent || '#FFFFFF'
+                          : isDark
+                          ? '#64748B'
+                          : '#FFFFFF'
+                        : undefined
+                    }
+                    ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                  />
+                </View>
+              </View>
+
+              {/* Permission Banner if enabled but not granted */}
+              {settings.payment_detector_enabled && !hasNotificationAccess && (
+                <>
+                  <View style={[styles.divider, { backgroundColor: colors.border }]} />
+                  <View
+                    style={[
+                      styles.permissionAlertCard,
+                      {
+                        backgroundColor: isDark ? 'rgba(245, 158, 11, 0.1)' : '#FFFBEB',
+                        borderColor: isDark ? 'rgba(245, 158, 11, 0.3)' : '#FDE68A',
+                      },
+                    ]}
+                  >
+                    <View style={styles.permissionAlertLeft}>
+                      <AlertCircle size={18} color="#F59E0B" />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.permissionAlertTitle, { color: isDark ? '#FDE68A' : '#92400E' }]}>
+                          Notification Access Required
+                        </Text>
+                        <Text style={[styles.permissionAlertDesc, { color: isDark ? '#CBD5E1' : '#B45309' }]}>
+                          Android requires permission to read incoming payment alerts from banking apps.
+                        </Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={() => PaymentDetectorNative.openNotificationAccessSettings()}
+                      style={[styles.grantPermissionBtn, { backgroundColor: '#F59E0B' }]}
+                    >
+                      <Text style={styles.grantPermissionBtnText}>Grant Access</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+              {/* Lockscreen Privacy Mask Toggle */}
+              <View style={styles.settingsRow}>
+                <View style={styles.rowIconWrap}>
+                  <EyeOff size={19} color={colors.accent} />
+                </View>
+                <View style={styles.rowCenter}>
+                  <Text style={[styles.rowTitle, { color: colors.text }]}>
+                    Mask Amounts on Lock Screen
+                  </Text>
+                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                    Hide transaction values from lockscreen heads-up cards
+                  </Text>
+                </View>
+                <View style={styles.rowRight}>
+                  <Switch
+                    value={Boolean(settings.payment_detector_mask_lockscreen)}
+                    onValueChange={handleToggleLockscreenMask}
+                    trackColor={{
+                      false: isDark ? '#334155' : '#CBD5E1',
+                      true: colors.accent,
+                    }}
+                    thumbColor={
+                      Platform.OS === 'android'
+                        ? settings.payment_detector_mask_lockscreen
+                          ? colors.onAccent || '#FFFFFF'
+                          : isDark
+                          ? '#64748B'
+                          : '#FFFFFF'
+                        : undefined
+                    }
+                    ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                  />
+                </View>
+              </View>
+
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+              {/* Sideloaded APK Helper Accordion */}
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  triggerHaptic('light');
+                  setIsSideloadGuideExpanded(!isSideloadGuideExpanded);
+                }}
+                style={styles.settingsRow}
+              >
+                <View style={styles.rowIconWrap}>
+                  <ShieldAlert size={19} color={colors.accent} />
+                </View>
+                <View style={styles.rowCenter}>
+                  <Text style={[styles.rowTitle, { color: colors.text }]}>
+                    Sideloaded APK Setup Guide
+                  </Text>
+                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                    Fix "Restricted setting" on Android 13/14+
+                  </Text>
+                </View>
+                <View style={styles.rowRight}>
+                  {isSideloadGuideExpanded ? (
+                    <ChevronUp size={18} color={colors.textMuted} />
+                  ) : (
+                    <ChevronDown size={18} color={colors.textMuted} />
+                  )}
+                </View>
+              </TouchableOpacity>
+
+              {isSideloadGuideExpanded && (
+                <View
+                  style={[
+                    styles.sideloadGuideContainer,
+                    {
+                      backgroundColor: colors.surfaceSubtle,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.sideloadGuideHeader, { color: colors.text }]}>
+                    How to enable on Android 13 & 14+:
+                  </Text>
+                  <Text style={[styles.sideloadStep, { color: colors.textMuted }]}>
+                    1. Tap <Text style={{ fontWeight: '700', color: colors.text }}>"Open App Info"</Text> below.
+                  </Text>
+                  <Text style={[styles.sideloadStep, { color: colors.textMuted }]}>
+                    2. In system App Info, tap the <Text style={{ fontWeight: '700', color: colors.text }}>3 dots (⋮)</Text> in the top-right corner.
+                  </Text>
+                  <Text style={[styles.sideloadStep, { color: colors.textMuted }]}>
+                    3. Select <Text style={{ fontWeight: '700', color: colors.text }}>"Allow restricted settings"</Text> and verify with your PIN/Fingerprint.
+                  </Text>
+                  <Text style={[styles.sideloadStep, { color: colors.textMuted }]}>
+                    4. Return here and tap <Text style={{ fontWeight: '700', color: colors.text }}>"Notification Access"</Text> to toggle VaultPace on.
+                  </Text>
+
+                  <View style={styles.sideloadActionBtnsRow}>
+                    <TouchableOpacity
+                      activeOpacity={0.7}
+                      onPress={() => {
+                        triggerHaptic('light');
+                        PaymentDetectorNative.openAppDetailsSettings();
+                      }}
+                      style={[styles.sideloadActionBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                    >
+                      <Info size={14} color={colors.text} />
+                      <Text style={[styles.sideloadActionBtnText, { color: colors.text }]}>
+                        Open App Info
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      activeOpacity={0.7}
+                      onPress={() => {
+                        triggerHaptic('light');
+                        PaymentDetectorNative.openBatteryOptimizationSettings();
+                      }}
+                      style={[styles.sideloadActionBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+                    >
+                      <BatteryCharging size={14} color={colors.text} />
+                      <Text style={[styles.sideloadActionBtnText, { color: colors.text }]}>
+                        Disable Battery Limits
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )}
+
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+              {/* Supported Banking & Payment Apps Whitelist */}
+              <View style={{ paddingVertical: 6 }}>
+                <Text style={[styles.whitelistTitle, { color: colors.text }]}>
+                  Monitored Financial Apps
+                </Text>
+                <Text style={[styles.whitelistSubtitle, { color: colors.textMuted }]}>
+                  Only notifications from toggled apps are processed. All others are ignored.
+                </Text>
+
+                <View style={styles.whitelistGrid}>
+                  {WHITELIST_APPS.map((item) => {
+                    const allowedPkgs = settings.payment_detector_allowed_packages || DEFAULT_ALLOWED_PACKAGES;
+                    const isChecked = allowedPkgs.includes(item.pkg);
+                    return (
+                      <TouchableOpacity
+                        key={item.id}
+                        activeOpacity={0.8}
+                        onPress={() => handleToggleAllowedPackage(item)}
+                        style={[
+                          styles.whitelistAppRow,
+                          {
+                            backgroundColor: colors.surfaceSubtle,
+                            borderColor: isChecked ? colors.accent + '40' : colors.border,
+                          },
+                        ]}
+                      >
+                        <View style={styles.whitelistAppLeft}>
+                          <View
+                            style={[
+                              styles.whitelistAppDot,
+                              { backgroundColor: item.iconColor },
+                            ]}
+                          />
+                          <Text style={[styles.whitelistAppName, { color: colors.text }]}>
+                            {item.label}
+                          </Text>
+                        </View>
+                        <Switch
+                          value={isChecked}
+                          onValueChange={() => handleToggleAllowedPackage(item)}
+                          trackColor={{
+                            false: isDark ? '#334155' : '#CBD5E1',
+                            true: colors.accent,
+                          }}
+                          thumbColor={
+                            Platform.OS === 'android'
+                              ? isChecked
+                                ? colors.onAccent || '#FFFFFF'
+                                : isDark
+                                ? '#64748B'
+                                : '#FFFFFF'
+                              : undefined
+                          }
+                          ios_backgroundColor={isDark ? '#334155' : '#CBD5E1'}
+                        />
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+              {/* Test Simulator Trigger Button */}
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  triggerHaptic('light');
+                  setIsSimulatorModalOpen(true);
+                }}
+                style={styles.settingsRow}
+              >
+                <View style={styles.rowIconWrap}>
+                  <Sparkles size={19} color={colors.accent} />
+                </View>
+                <View style={styles.rowCenter}>
+                  <Text style={[styles.rowTitle, { color: colors.text }]}>
+                    Test Detector (Simulate UPI Alert)
+                  </Text>
+                  <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                    Test background parsing with sample GPay, PhonePe, or SMS alerts
+                  </Text>
+                </View>
+                <View style={styles.rowRight}>
+                  <ChevronRight size={16} color={colors.textMuted} />
+                </View>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
 
         {/* =========================================================================
             Offline-First Zero-Config Backup & Restore
@@ -919,20 +1588,20 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             <TouchableOpacity
               onPress={handleExportBackup}
               disabled={isExportingBackup}
-              style={styles.actionRow}
+              style={styles.settingsRow}
             >
-              <View style={styles.actionLeft}>
+              <View style={styles.rowIconWrap}>
                 <CloudUpload size={20} color={colors.accent} />
-                <View style={{ flex: 1, paddingRight: 6 }}>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>
-                    {isExportingBackup ? 'Preparing Backup...' : 'Export Backup'}
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Save offline JSON vault snapshot to Google Drive or local storage
-                  </Text>
-                </View>
               </View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  {isExportingBackup ? 'Preparing Backup...' : 'Export Backup'}
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Save offline JSON vault snapshot to Google Drive or local storage
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
                 {settings.last_backup_date ? (
                   <Text style={{ fontSize: 11, fontWeight: '700', color: colors.accent }}>
                     {new Date(settings.last_backup_date).toLocaleDateString()}
@@ -948,20 +1617,22 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             <TouchableOpacity
               onPress={handleRestoreBackup}
               disabled={isRestoringBackup}
-              style={styles.actionRow}
+              style={styles.settingsRow}
             >
-              <View style={styles.actionLeft}>
+              <View style={styles.rowIconWrap}>
                 <CloudDownload size={20} color={colors.accent} />
-                <View style={{ flex: 1, paddingRight: 6 }}>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>
-                    {isRestoringBackup ? 'Reading File...' : 'Restore Backup'}
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Select & restore backup file directly from Google Drive or device
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  {isRestoringBackup ? 'Reading File...' : 'Restore Backup'}
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Select & restore backup file directly from Google Drive or device
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
           </View>
         </View>
@@ -986,20 +1657,22 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                 triggerHaptic('light');
                 navigation.navigate('Debts' as any);
               }}
-              style={styles.actionRow}
+              style={styles.settingsRow}
             >
-              <View style={styles.actionLeft}>
+              <View style={styles.rowIconWrap}>
                 <Coins size={20} color={colors.accent} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>
-                    Debts & IOUs (Loan Tracker)
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Track borrowed & lent money with contacts and settlements
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  Debts & IOUs (Loan Tracker)
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Track borrowed & lent money with contacts and settlements
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
@@ -1008,56 +1681,62 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
             <TouchableOpacity
               onPress={handleExportPdf}
               disabled={isExportingPdf}
-              style={styles.actionRow}
+              style={styles.settingsRow}
             >
-              <View style={styles.actionLeft}>
+              <View style={styles.rowIconWrap}>
                 <FileText size={20} color={colors.accent} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>
-                    {isExportingPdf ? 'Generating PDF...' : 'Export PDF Statement'}
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Formatted document with balances & transaction history
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  {isExportingPdf ? 'Generating PDF...' : 'Export PDF Statement'}
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Formatted document with balances & transaction history
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Export CSV */}
-            <TouchableOpacity onPress={handleExportCSV} style={styles.actionRow}>
-              <View style={styles.actionLeft}>
+            <TouchableOpacity onPress={handleExportCSV} style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <Download size={18} color={colors.accent} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.text }]}>
-                    Export CSV Spreadsheet
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Table formatted for Excel, Google Sheets, Numbers
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.text }]}>
+                  Export CSV Spreadsheet
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Table formatted for Excel, Google Sheets, Numbers
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
 
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
             {/* Reset Database */}
-            <TouchableOpacity onPress={handleResetData} style={styles.actionRow}>
-              <View style={styles.actionLeft}>
+            <TouchableOpacity onPress={handleResetData} style={styles.settingsRow}>
+              <View style={styles.rowIconWrap}>
                 <RotateCcw size={18} color={colors.danger} />
-                <View>
-                  <Text style={[styles.actionTitle, { color: colors.danger }]}>
-                    Reset Records (Clean Slate)
-                  </Text>
-                  <Text style={[styles.actionSubtitle, { color: colors.textMuted }]}>
-                    Reset database to zero transactions & default INR wallets
-                  </Text>
-                </View>
               </View>
-              <ChevronRight size={16} color={colors.textMuted} />
+              <View style={styles.rowCenter}>
+                <Text style={[styles.rowTitle, { color: colors.danger }]}>
+                  Reset Records (Clean Slate)
+                </Text>
+                <Text style={[styles.rowSubtitle, { color: colors.textMuted }]}>
+                  Reset database to zero transactions & default INR wallets
+                </Text>
+              </View>
+              <View style={styles.rowRight}>
+                <ChevronRight size={16} color={colors.textMuted} />
+              </View>
             </TouchableOpacity>
           </View>
         </View>
@@ -1076,7 +1755,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
           />
           <View style={{ flex: 1 }}>
             <Text style={[styles.privacyTitle, { color: colors.text }]}>
-              VaultPace Mobile v1.2.0
+              VaultPace Mobile v2.0.0
             </Text>
             <Text style={[styles.privacyDesc, { color: colors.textMuted }]}>
               Zero tracking • 100% on-device SQLite/AsyncStorage • Biometric & scrambled PIN protected
@@ -1106,6 +1785,69 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
         visible={isAddCategoryModalOpen}
         onClose={() => setIsAddCategoryModalOpen(false)}
       />
+
+      {/* Test Detector Preset Simulator Modal */}
+      <Modal
+        visible={isSimulatorModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsSimulatorModalOpen(false)}
+      >
+        <View style={styles.simulatorModalOverlay}>
+          <View
+            style={[
+              styles.simulatorModalContent,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+            ]}
+          >
+            <View style={styles.simulatorHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.simulatorTitle, { color: colors.text }]}>
+                  Test Payment Detector
+                </Text>
+                <Text style={[styles.simulatorSubtitle, { color: colors.textMuted }]}>
+                  Select a sample notification to dispatch into the detector engine
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setIsSimulatorModalOpen(false)}
+                style={[styles.simulatorCloseBtn, { backgroundColor: colors.surfaceSubtle }]}
+              >
+                <X size={18} color={colors.text} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
+              {SIMULATOR_PRESETS.map((preset, index) => (
+                <TouchableOpacity
+                  key={index}
+                  activeOpacity={0.75}
+                  onPress={() => handleSimulateAlert(preset)}
+                  style={[
+                    styles.presetCard,
+                    {
+                      backgroundColor: colors.surfaceSubtle,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.presetTopRow}>
+                    <Text style={[styles.presetAppTag, { color: colors.accent }]}>
+                      {preset.title}
+                    </Text>
+                    <Text style={[styles.presetMerchant, { color: colors.text }]}>
+                      {preset.merchant}
+                    </Text>
+                  </View>
+                  <Text style={[styles.presetBody, { color: colors.textMuted }]} numberOfLines={2}>
+                    "{preset.text}"
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -1178,16 +1920,42 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     padding: 16,
   },
+  settingsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 4,
+  },
+  rowIconWrap: {
+    width: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  rowCenter: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  rowRight: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   cardRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
   },
   iconWithLabel: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 12,
     flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
   },
   rowTitle: {
     fontSize: 14,
@@ -1197,6 +1965,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '500',
     marginTop: 2,
+    lineHeight: 16,
   },
   divider: {
     height: 1,
@@ -1248,8 +2017,9 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
     paddingVertical: 4,
   },
   actionLeft: {
@@ -1257,16 +2027,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     flex: 1,
-    paddingRight: 10,
+    flexShrink: 1,
+    minWidth: 0,
   },
   actionTitle: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '700',
   },
   actionSubtitle: {
     fontSize: 11,
     fontWeight: '500',
     marginTop: 2,
+    lineHeight: 16,
   },
   privacyFooter: {
     flexDirection: 'row',
@@ -1304,5 +2076,201 @@ const styles = StyleSheet.create({
   categoryActionBtnText: {
     fontSize: 12,
     fontWeight: '700',
+  },
+  sectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  detectorStatusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  detectorStatusText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  permissionAlertCard: {
+    padding: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginVertical: 4,
+    gap: 10,
+  },
+  permissionAlertLeft: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  permissionAlertTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  permissionAlertDesc: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 2,
+  },
+  grantPermissionBtn: {
+    alignSelf: 'flex-end',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  grantPermissionBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  sideloadGuideContainer: {
+    padding: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginVertical: 6,
+  },
+  sideloadGuideHeader: {
+    fontSize: 13,
+    fontWeight: '800',
+    marginBottom: 8,
+  },
+  sideloadStep: {
+    fontSize: 12,
+    lineHeight: 18,
+    marginBottom: 4,
+  },
+  sideloadActionBtnsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  sideloadActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  sideloadActionBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  whitelistTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  whitelistSubtitle: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginBottom: 10,
+  },
+  whitelistGrid: {
+    gap: 8,
+  },
+  whitelistAppRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  whitelistAppLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  whitelistAppDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  whitelistAppName: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  simulatorModalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  simulatorModalContent: {
+    width: '100%',
+    maxHeight: '80%',
+    borderRadius: 24,
+    borderWidth: 1.5,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.25,
+    shadowRadius: 16,
+    elevation: 10,
+  },
+  simulatorHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+    gap: 10,
+  },
+  simulatorTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+  },
+  simulatorSubtitle: {
+    fontSize: 12,
+    marginTop: 2,
+    lineHeight: 16,
+  },
+  simulatorCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  presetCard: {
+    padding: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginBottom: 10,
+  },
+  presetTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  presetAppTag: {
+    fontSize: 11,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  presetMerchant: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  presetBody: {
+    fontSize: 11,
+    lineHeight: 15,
   },
 });

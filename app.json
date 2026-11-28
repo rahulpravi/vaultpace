@@ -2,7 +2,8 @@
   "expo": {
     "name": "VaultPace",
     "slug": "vaultpace-tracker",
-    "version": "1.0.0",
+    "version": "2.0.0",
+    "scheme": "vaultpace",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "jsEngine": "hermes",
@@ -35,13 +36,15 @@
       }
     },
     "android": {
+      "versionCode": 2,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#000000"
       },
       "package": "com.vaultpace.app",
       "permissions": [
-        "android.permission.READ_CONTACTS"
+        "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS"
       ],
       "splash": {
         "image": "./assets/icon.png",
@@ -81,6 +84,45 @@
         }
       ],
       [
+        "react-native-android-widget",
+        {
+          "widgets": [
+            {
+              "name": "VaultGaugeWidget",
+              "label": "VaultPace Budget Gauge",
+              "description": "Smartwatch curved arc gauge with monthly budget pacing & days left",
+              "minWidth": "150dp",
+              "minHeight": "150dp",
+              "targetCellWidth": 2,
+              "targetCellHeight": 2,
+              "resizeMode": "horizontal|vertical",
+              "updatePeriodMillis": 1800000
+            },
+            {
+              "name": "VaultStatsWidget",
+              "label": "VaultPace Stats Grid",
+              "description": "Smartwatch 2x2 bento grid of Net Worth, Spent, Income & IOUs",
+              "minWidth": "150dp",
+              "minHeight": "150dp",
+              "targetCellWidth": 2,
+              "targetCellHeight": 2,
+              "resizeMode": "horizontal|vertical",
+              "updatePeriodMillis": 1800000
+            },
+            {
+              "name": "VaultActionsWidget",
+              "label": "VaultPace Quick Actions",
+              "description": "100% private smartwatch pill shortcuts for Expense, Income & Debts",
+              "minWidth": "150dp",
+              "minHeight": "150dp",
+              "targetCellWidth": 2,
+              "targetCellHeight": 2,
+              "resizeMode": "horizontal|vertical"
+            }
+          ]
+        }
+      ],
+      [
         "expo-build-properties",
         {
           "android": {
@@ -90,16 +132,18 @@
             "buildArchs": [
               "arm64-v8a"
             ],
-            "enableBundleCompression": false
+            "enableBundleCompression": false,
+            "extraProguardRules": "-keep class com.reactnativeandroidwidget.** { *; }\n-keep class * extends com.reactnativeandroidwidget.RNWidgetProvider { *; }\n-keep class **.paymentlistener.** { *; }"
           }
         }
-      ]
+      ],
+      "./plugins/withPaymentListener"
     ],
     "extra": {
       "eas": {
-        "projectId": "62d18109-cdc0-4d0b-aeac-14167cb077f1"
+        "projectId": "9a5695a6-ee0d-44c4-9fce-70793e3c1645"
       }
     },
-    "owner": "dark0666"
+    "owner": "dark143"
   }
 }

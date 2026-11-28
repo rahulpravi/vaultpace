@@ -4,13 +4,11 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  Dimensions,
-  Platform,
 } from 'react-native';
-import Svg, { Path, Circle, G } from 'react-native-svg';
+import Svg, { Path, Circle } from 'react-native-svg';
 import { useAppTheme } from '../../theme/useTheme';
 import { Budget, Transaction, Category } from '../../types';
-import { sortCategoriesWithOtherLast, isOtherCategory } from '../../store/useStore';
+import { sortCategoriesWithOtherLast } from '../../store/useStore';
 import { getCategoryIconComponent } from '../../utils/categoryIcons';
 import { triggerHaptic } from '../../utils/haptics';
 import { showAlert } from '../../store/useAlertStore';
@@ -19,8 +17,6 @@ import {
   Info,
   ChevronLeft,
   ChevronRight,
-  TrendingDown,
-  TrendingUp,
 } from 'lucide-react-native';
 
 /**
@@ -45,7 +41,84 @@ export function formatMonthYear(monthStr: string): string {
   }
 }
 
-interface DonutSliceItem {
+/**
+ * Solid color blending helper to calculate an opaque dimmed color for inactive slices.
+ * Blends colorHex (weight) with bgHex (1 - weight) to eliminate alpha bleeding.
+ */
+function blendColors(colorHex: string, bgHex: string, weight: number): string {
+  const parseHex = (hex: string) => {
+    let clean = (hex || '#000000').replace('#', '');
+    if (clean.length === 3) {
+      clean = clean.split('').map((c) => c + c).join('');
+    }
+    const num = parseInt(clean, 16);
+    if (isNaN(num)) return { r: 100, g: 116, b: 139 };
+    return {
+      r: (num >> 16) & 255,
+      g: (num >> 8) & 255,
+      b: num & 255,
+    };
+  };
+
+  try {
+    const c1 = parseHex(colorHex);
+    const c2 = parseHex(bgHex);
+    const r = Math.round(c1.r * weight + c2.r * (1 - weight));
+    const g = Math.round(c1.g * weight + c2.g * (1 - weight));
+    const b = Math.round(c1.b * weight + c2.b * (1 - weight));
+    return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+  } catch {
+    return colorHex;
+  }
+}
+
+/**
+ * Iteratively relaxes badge angles around the circle so no two adjacent badges
+ * are closer than minSeparation degrees, preserving cyclic order with damping.
+ */
+function relaxBadgeAngles(
+  rawAngles: number[],
+  minSeparation = 28,
+  maxIterations = 50,
+  damping = 0.35
+): number[] {
+  const n = rawAngles.length;
+  if (n <= 1) return [...rawAngles];
+
+  // If total required angular span exceeds 360, clamp minSeparation
+  const effectiveMinSeparation = Math.min(minSeparation, 360 / n);
+
+  const angles = [...rawAngles];
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    let maxOverlap = 0;
+    const deltas = new Array(n).fill(0);
+
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      let diff = angles[j] - angles[i];
+      if (diff < 0) diff += 360;
+
+      if (diff < effectiveMinSeparation) {
+        const overlap = effectiveMinSeparation - diff;
+        if (overlap > maxOverlap) maxOverlap = overlap;
+        const shift = overlap * 0.5 * damping;
+        deltas[i] -= shift;
+        deltas[j] += shift;
+      }
+    }
+
+    if (maxOverlap < 0.05) break;
+
+    for (let i = 0; i < n; i++) {
+      angles[i] = (angles[i] + deltas[i] + 360) % 360;
+    }
+  }
+
+  return angles;
+}
+
+export interface DonutSliceItem {
   category: Category;
   spent: number;
   count: number;
@@ -55,9 +128,14 @@ interface DonutSliceItem {
   endAngle: number;
   midAngle: number;
   pathData: string;
-  badgeX: number;
-  badgeY: number;
-  showBadge: boolean;
+  isFullCircle?: boolean;
+}
+
+export interface BadgeItem {
+  category: Category;
+  angle: number;
+  x: number;
+  y: number;
 }
 
 export interface MonthlySpendingDonutProps {
@@ -71,14 +149,20 @@ export interface MonthlySpendingDonutProps {
   isPrivacyMode?: boolean;
 }
 
-// Fixed dimensions for SVG canvas to guarantee crisp pixel rendering
-const CHART_SIZE = 280;
-const CENTER_X = CHART_SIZE / 2; // 140
-const CENTER_Y = CHART_SIZE / 2; // 140
-const RING_RADIUS = 88;
+// Geometry constants tuned for clearance and zero clipping
+const CHART_SIZE = 300;
+const CENTER_X = CHART_SIZE / 2; // 150
+const CENTER_Y = CHART_SIZE / 2; // 150
+const RING_RADIUS = 80;
 const STROKE_WIDTH = 22;
-const BASE_BADGE_RADIUS = 118;
+// Outer edge of donut stroke = 80 + 11 = 91px
+// BADGE_ORBIT_RADIUS = 91 + 29 = 120px
+// Inner edge of badge = 120 - 16 = 104px (13px clearance to donut stroke, >= 10-12px even when scaled)
+// Farthest edge of badge = 120 + 18 = 138px (12px padding to 150px SVG edge, zero clipping)
+const BADGE_ORBIT_RADIUS = 120;
 const BADGE_SIZE = 32;
+const GAP_DEGREES = 2.5; // Uniform angular gap between slices with butt caps
+const MIN_BADGE_SEPARATION_DEG = 28; // Minimum angular separation between floating icon badges
 
 export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
   budget,
@@ -144,9 +228,20 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
   const isOverBudget = hasBudgetSet && totalSpentCents > budgetLimitCents;
   const remainingCents = hasBudgetSet ? budgetLimitCents - totalSpentCents : 0;
 
+  // Polar-to-Cartesian coordinate helper (0 degrees is at 12 o'clock, clockwise)
+  const polarToCartesian = useCallback((deg: number, radius: number) => {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    return {
+      x: CENTER_X + radius * Math.cos(rad),
+      y: CENTER_Y + radius * Math.sin(rad),
+    };
+  }, []);
+
   // Category breakdown calculation sorted with "Other" strictly last
-  const slices: DonutSliceItem[] = useMemo(() => {
-    if (totalSpentCents <= 0) return [];
+  const { slices, badges } = useMemo(() => {
+    if (totalSpentCents <= 0) {
+      return { slices: [], badges: [] };
+    }
 
     const spentMap: Record<string, number> = {};
     const countMap: Record<string, number> = {};
@@ -163,50 +258,43 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
     // Pin "Other" last across active categories
     const sortedCategories = sortCategoriesWithOtherLast(activeCategories);
 
-    if (sortedCategories.length === 0) return [];
+    if (sortedCategories.length === 0) {
+      return { slices: [], badges: [] };
+    }
 
-    // Helper: convert angle in degrees (clockwise from 12 o'clock) to Cartesian (x, y)
-    const polarToCartesian = (deg: number, radius: number) => {
-      const rad = ((deg - 90) * Math.PI) / 180;
-      return {
-        x: CENTER_X + radius * Math.cos(rad),
-        y: CENTER_Y + radius * Math.sin(rad),
-      };
-    };
-
-    // If only 1 category has spending, it takes the entire 360 ring
+    // Edge case: Exactly 1 category has spending (takes entire 360 degrees)
     if (sortedCategories.length === 1) {
       const cat = sortedCategories[0];
       const spent = spentMap[cat.id] || 0;
       const count = countMap[cat.id] || 0;
-      const badgePos = polarToCartesian(180, BASE_BADGE_RADIUS);
+      const badgePos = polarToCartesian(180, BADGE_ORBIT_RADIUS);
 
-      // Draw almost full circle with rounded ends visible at top
-      const p1 = polarToCartesian(2, RING_RADIUS);
-      const p2 = polarToCartesian(358, RING_RADIUS);
-      const pathData = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${RING_RADIUS} ${RING_RADIUS} 0 1 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+      const singleSlice: DonutSliceItem = {
+        category: cat,
+        spent,
+        count,
+        ratio: 1,
+        percentageOfTotal: 100,
+        startAngle: 0,
+        endAngle: 360,
+        midAngle: 180,
+        pathData: '',
+        isFullCircle: true,
+      };
 
-      return [
-        {
-          category: cat,
-          spent,
-          count,
-          ratio: 1,
-          percentageOfTotal: 100,
-          startAngle: 0,
-          endAngle: 360,
-          midAngle: 180,
-          pathData,
-          badgeX: badgePos.x,
-          badgeY: badgePos.y,
-          showBadge: true,
-        },
-      ];
+      const singleBadge: BadgeItem = {
+        category: cat,
+        angle: 180,
+        x: badgePos.x,
+        y: badgePos.y,
+      };
+
+      return { slices: [singleSlice], badges: [singleBadge] };
     }
 
     // Multiple categories: distribute 360 degrees
     let currentAngle = 0;
-    const items: Array<{
+    const rawSlices: Array<{
       category: Category;
       spent: number;
       count: number;
@@ -226,7 +314,7 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
 
       // Allocate angle proportional to ratio
       let sliceAngle = ratio * 360;
-      // Guarantee last category covers through exactly 360 to prevent fractional gaps
+      // Guarantee last category covers through exactly 360 to prevent rounding gaps
       if (i === sortedCategories.length - 1) {
         sliceAngle = 360 - currentAngle;
       }
@@ -235,7 +323,7 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
       const endAngle = currentAngle + sliceAngle;
       const midAngle = (startAngle + endAngle) / 2;
 
-      items.push({
+      rawSlices.push({
         category: cat,
         spent,
         count,
@@ -249,46 +337,66 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
       currentAngle = endAngle;
     }
 
-    // Build SVG paths and floating badge positions with collision prevention
-    return items.map((item, idx) => {
+    // 1. Build non-overlapping slice paths with strokeLinecap="butt" and uniform angular gap
+    const computedSlices: DonutSliceItem[] = rawSlices.map((item) => {
       const span = item.endAngle - item.startAngle;
-      // Inset each slice slightly so strokeLinecap="round" doesn't overlap adjacent caps
-      const gap = Math.min(4.5, span * 0.18);
+      // Angular gap between adjacent slices
+      const gap = Math.min(GAP_DEGREES, span * 0.4);
       const startAdj = item.startAngle + gap / 2;
       const endAdj = item.endAngle - gap / 2;
 
-      const p1 = polarToCartesian(startAdj, RING_RADIUS);
-      const p2 = polarToCartesian(endAdj, RING_RADIUS);
-      const largeArcFlag = endAdj - startAdj > 180 ? 1 : 0;
-      const pathData = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${RING_RADIUS} ${RING_RADIUS} 0 ${largeArcFlag} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
-
-      // Collision/overlap prevention:
-      // Hide badges for slices below 4% share to avoid badge clustering
-      const showBadge = item.percentageOfTotal >= 4;
-
-      // Check distance to next badge; if very close (< 20 deg), stagger radius
-      let badgeRadius = BASE_BADGE_RADIUS;
-      const nextItem = items[(idx + 1) % items.length];
-      if (nextItem && Math.abs(nextItem.midAngle - item.midAngle) < 22) {
-        badgeRadius = idx % 2 === 0 ? BASE_BADGE_RADIUS - 4 : BASE_BADGE_RADIUS + 6;
+      let pathData = '';
+      if (endAdj > startAdj) {
+        const p1 = polarToCartesian(startAdj, RING_RADIUS);
+        const p2 = polarToCartesian(endAdj, RING_RADIUS);
+        const largeArcFlag = endAdj - startAdj > 180 ? 1 : 0;
+        pathData = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${RING_RADIUS} ${RING_RADIUS} 0 ${largeArcFlag} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
       }
-
-      const badgePos = polarToCartesian(item.midAngle, badgeRadius);
 
       return {
         ...item,
         pathData,
-        badgeX: badgePos.x,
-        badgeY: badgePos.y,
-        showBadge,
+        isFullCircle: false,
       };
     });
-  }, [monthExpenses, categories, totalSpentCents]);
+
+    // 2. Filter badges: show badges for categories that represent at least 3% (or all if <= 6 categories)
+    const eligibleBadges = rawSlices.filter((s) => {
+      if (rawSlices.length <= 6) return true;
+      return s.percentageOfTotal >= 3;
+    });
+
+    // 3. Iterative relaxation pass to enforce minimum angular separation between adjacent badges
+    const rawBadgeAngles = eligibleBadges.map((b) => b.midAngle);
+    const relaxedAngles = relaxBadgeAngles(rawBadgeAngles, MIN_BADGE_SEPARATION_DEG);
+
+    // 4. Map final badge Cartesian coordinates using relaxed angles and badgeOrbitRadius
+    const computedBadges: BadgeItem[] = eligibleBadges.map((b, idx) => {
+      const angle = relaxedAngles[idx];
+      const pos = polarToCartesian(angle, BADGE_ORBIT_RADIUS);
+      return {
+        category: b.category,
+        angle,
+        x: pos.x,
+        y: pos.y,
+      };
+    });
+
+    return { slices: computedSlices, badges: computedBadges };
+  }, [monthExpenses, categories, totalSpentCents, polarToCartesian]);
 
   // Selected category slice entity (if any)
   const selectedSlice = useMemo(() => {
     if (!selectedCategoryId) return null;
     return slices.find((s) => s.category.id === selectedCategoryId) || null;
+  }, [slices, selectedCategoryId]);
+
+  // Re-order SVG slices so the selected slice is always rendered LAST in the SVG DOM (sitting cleanly on top)
+  const orderedSlices = useMemo(() => {
+    if (!selectedCategoryId) return slices;
+    const inactive = slices.filter((s) => s.category.id !== selectedCategoryId);
+    const active = slices.filter((s) => s.category.id === selectedCategoryId);
+    return [...inactive, ...active];
   }, [slices, selectedCategoryId]);
 
   // Toggle category selection
@@ -383,7 +491,7 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
         {/* SVG Donut Chart Area */}
         <View style={styles.chartWrapper}>
           <Svg width={CHART_SIZE} height={CHART_SIZE} viewBox={`0 0 ${CHART_SIZE} ${CHART_SIZE}`}>
-            {/* Background Base Ring */}
+            {/* Background Base Ring Track */}
             <Circle
               cx={CENTER_X}
               cy={CENTER_Y}
@@ -393,60 +501,82 @@ export const MonthlySpendingDonut: React.FC<MonthlySpendingDonutProps> = ({
               fill="none"
             />
 
-            {/* Category Slices */}
-            {slices.map((slice) => {
+            {/* Category Slices with butt caps, crisp gaps, and solid color blending */}
+            {orderedSlices.map((slice) => {
               const isSelected = selectedCategoryId === slice.category.id;
               const hasSelection = Boolean(selectedCategoryId);
-              const sliceOpacity = !hasSelection ? 1 : isSelected ? 1 : 0.32;
-              const strokeWidth = isSelected ? STROKE_WIDTH + 3 : STROKE_WIDTH;
+
+              // Compute solid opaque dimmed hex color for inactive slices (no alpha bleeding)
+              const strokeColor = !hasSelection
+                ? slice.category.color || colors.accent
+                : isSelected
+                ? slice.category.color || colors.accent
+                : blendColors(slice.category.color || colors.accent, colors.surface, 0.30);
+
+              const currentStrokeWidth = isSelected ? STROKE_WIDTH + 3 : STROKE_WIDTH;
+
+              // If single category fills the entire donut
+              if (slice.isFullCircle) {
+                return (
+                  <Circle
+                    key={slice.category.id}
+                    cx={CENTER_X}
+                    cy={CENTER_Y}
+                    r={RING_RADIUS}
+                    stroke={strokeColor}
+                    strokeWidth={currentStrokeWidth}
+                    fill="none"
+                    onPress={() => handleToggleCategory(slice.category.id)}
+                  />
+                );
+              }
+
+              if (!slice.pathData) return null;
 
               return (
                 <Path
                   key={slice.category.id}
                   d={slice.pathData}
-                  stroke={slice.category.color || colors.accent}
-                  strokeWidth={strokeWidth}
-                  strokeLinecap="round"
+                  stroke={strokeColor}
+                  strokeWidth={currentStrokeWidth}
+                  strokeLinecap="butt"
                   fill="none"
-                  opacity={sliceOpacity}
                   onPress={() => handleToggleCategory(slice.category.id)}
                 />
               );
             })}
           </Svg>
 
-          {/* Floating Category Icon Badges Positioned Absolutely Around the Donut */}
-          {slices.map((slice) => {
-            if (!slice.showBadge) return null;
-
-            const isSelected = selectedCategoryId === slice.category.id;
+          {/* Floating Category Icon Badges Positioned with Relaxed Clearance */}
+          {badges.map((b) => {
+            const isSelected = selectedCategoryId === b.category.id;
             const hasSelection = Boolean(selectedCategoryId);
             const badgeOpacity = !hasSelection ? 1 : isSelected ? 1 : 0.45;
-            const IconComponent = getCategoryIconComponent(slice.category.icon);
+            const IconComponent = getCategoryIconComponent(b.category.icon);
 
             return (
               <TouchableOpacity
-                key={`badge-${slice.category.id}`}
+                key={`badge-${b.category.id}`}
                 activeOpacity={0.75}
-                onPress={() => handleToggleCategory(slice.category.id)}
+                onPress={() => handleToggleCategory(b.category.id)}
                 hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                 style={[
                   styles.floatingBadge,
                   {
-                    left: slice.badgeX - BADGE_SIZE / 2,
-                    top: slice.badgeY - BADGE_SIZE / 2,
+                    left: b.x - BADGE_SIZE / 2,
+                    top: b.y - BADGE_SIZE / 2,
                     backgroundColor: colors.surface,
-                    borderColor: isSelected ? slice.category.color : colors.border,
+                    borderColor: isSelected ? b.category.color : colors.border,
                     borderWidth: isSelected ? 2 : 1.2,
                     opacity: badgeOpacity,
-                    transform: [{ scale: isSelected ? 1.14 : 1 }],
+                    transform: [{ scale: isSelected ? 1.12 : 1 }],
                   },
                 ]}
-                accessibilityLabel={`${slice.category.name} category slice`}
+                accessibilityLabel={`${b.category.name} category slice`}
               >
                 <IconComponent
                   size={15}
-                  color={slice.category.color || colors.accent}
+                  color={b.category.color || colors.accent}
                   strokeWidth={2.4}
                 />
               </TouchableOpacity>
@@ -712,9 +842,11 @@ const styles = StyleSheet.create({
   // Center hole inside donut
   centerHole: {
     position: 'absolute',
-    width: 140,
-    height: 140,
-    borderRadius: 70,
+    width: 136,
+    height: 136,
+    borderRadius: 68,
+    left: CENTER_X - 68,
+    top: CENTER_Y - 68,
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 5,
@@ -725,7 +857,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
   },
   centerPercent: {
-    fontSize: 34,
+    fontSize: 32,
     fontWeight: '800',
     letterSpacing: -0.5,
   },

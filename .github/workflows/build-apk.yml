@@ -1,101 +1,174 @@
-name: Build Android APK
+name: Build Android Release APK
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Version Tag for Release APK'
+        required: false
+        default: 'v2.0.0'
+  push:
+    tags:
+      - 'v*'
 
 permissions:
   contents: write
 
 jobs:
   build-apk:
-    name: Build & Package Android APK
+    name: Build Production arm64-v8a APK
     runs-on: ubuntu-latest
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Java Development Kit (JDK 17)
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: "8.5"
+      - name: Install Dependencies
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
 
-      - name: Configure Android SDK Licenses & Environment
+      - name: Clean Expo Prebuild (Generate native Android with plugins & ProGuard)
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Configure Safe Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p "$ANDROID_HOME/licenses"
-          printf "24333f8a63b68256927903a6f786504046cb2e9e\n89338d0d9b183fb97af1110d21247c2126fb1f20\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$ANDROID_HOME/licenses/android-sdk-license"
-          printf "84831b9409646a2a0e23e25d2b7ac535c8e2354c\n" > "$ANDROID_HOME/licenses/android-sdk-preview-license"
+          mkdir -p android/app
+          
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Decoding repository release keystore secret..."
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+            export STORE_PASS="${KEYSTORE_PASSWORD}"
+            export ALIAS="${KEY_ALIAS}"
+            export KEY_PASS="${KEY_PASSWORD}"
+          else
+            echo "No repository keystore secrets found. Generating standalone release keystore on runner..."
+            keytool -genkeypair -v \
+              -keystore android/app/release.keystore \
+              -alias vaultpace \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass vaultpace \
+              -keypass vaultpace \
+              -dname "CN=VaultPace, OU=Mobile, O=VaultPace, L=City, S=State, C=US"
+            export STORE_PASS="vaultpace"
+            export ALIAS="vaultpace"
+            export KEY_PASS="vaultpace"
+          fi
+
+          # Inject release signingConfig into android/app/build.gradle
+          node -e '
+            const fs = require("fs");
+            const file = "android/app/build.gradle";
+            let content = fs.readFileSync(file, "utf8");
+
+            const storePass = process.env.STORE_PASS || "vaultpace";
+            const alias = process.env.ALIAS || "vaultpace";
+            const keyPass = process.env.KEY_PASS || "vaultpace";
+
+            const releaseConfig = [
+              "signingConfigs {",
+              "        release {",
+              "            storeFile file(\"release.keystore\")",
+              "            storePassword \"" + storePass + "\"",
+              "            keyAlias \"" + alias + "\"",
+              "            keyPassword \"" + keyPass + "\"",
+              "        }"
+            ].join("\n");
+
+            // 1. Insert release signingConfig if missing
+            if (!content.includes("release.keystore")) {
+              content = content.replace(/signingConfigs\s*\{/, releaseConfig);
+            }
+
+            // 2. Ensure release buildType points to signingConfigs.release
+            content = content.replace(
+              /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?signingConfig\s+)signingConfigs\.\w+/,
+              "$1signingConfigs.release"
+            );
+
+            fs.writeFileSync(file, content);
+            console.log("Successfully injected release signing config into android/app/build.gradle");
+          '
+
+      - name: Build Production Release APK with Gradle
+        env:
+          _JAVA_OPTIONS: "-Xmx4096m -XX:+UseG1GC"
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -Dorg.gradle.daemon=false"
+        run: |
           cd android
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle wrapper --gradle-version 8.5
           chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Build Debug APK with Gradle
-        run: |
-          cd android
-          ./gradlew assembleDebug --stacktrace 2>&1 | tee /tmp/gradle-build.log || {
-            echo "### ❌ Gradle Build Error Details" >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            tail -n 120 /tmp/gradle-build.log >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            exit 1
-          }
-
-      - name: Copy & Rename APK
+      - name: Inspect & Package Release APK
+        id: package-apk
         run: |
           mkdir -p build-output
-          cp android/app/build/outputs/apk/debug/app-debug.apk build-output/VaultPace-v1.0.0-debug.apk
+          
+          # Find the compiled release APK
+          APK_FILE=$(find android/app/build/outputs/apk/release -type f -name "*.apk" ! -name "*unaligned*" | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: Release APK file was not found!"
+            exit 1
+          fi
 
-      - name: Upload APK as GitHub Artifact
+          # Determine version name
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version_tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          else
+            VERSION="v2.0.0"
+          fi
+
+          OUTPUT_APK="build-output/VaultPace-${VERSION}-arm64.apk"
+          cp "$APK_FILE" "$OUTPUT_APK"
+
+          # Calculate and display file size
+          FILE_SIZE=$(ls -lh "$OUTPUT_APK" | awk '{print $5}')
+          echo "=================================================="
+          echo "🎉 APK COMPILED SUCCESSFULLY!"
+          echo "Output File: $OUTPUT_APK"
+          echo "File Size:   $FILE_SIZE"
+          echo "=================================================="
+          
+          echo "apk_path=$OUTPUT_APK" >> $GITHUB_OUTPUT
+          echo "apk_size=$FILE_SIZE" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Upload Downloadable Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VaultPace-Android-APK
-          path: build-output/VaultPace-v1.0.0-debug.apk
+          name: VaultPace-${{ steps.package-apk.outputs.version }}-arm64
+          path: ${{ steps.package-apk.outputs.apk_path }}
           retention-days: 30
 
-      - name: Create GitHub Release
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.0
-          name: "VaultPace v1.0.0 Android Release"
-          body: |
-            ## VaultPace v1.0.0 (Android APK)
-            
-            - **Privacy-first**: Zero bank logins, zero telemetry, 100% offline local storage.
-            - **Burn rate pacing**: Real-time "Today" marker on monthly and weekly budgets.
-            - **Multi-currency**: Complete support for INR (₹), USD, EUR, GBP, CAD, AUD, JPY.
-            - **3-Click quick logging**: Smart increment chips.
-            
-            ### Installation:
-            1. Download `VaultPace-v1.0.0-debug.apk` to your Android device.
-            2. Tap the downloaded file to install (allow "Install from Unknown Sources" if prompted).
-          files: build-output/VaultPace-v1.0.0-debug.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true
-
       - name: Publish Success Step Summary
-        if: success()
         run: |
-          echo "## 🎉 VaultPace Android APK Built Successfully!" >> $GITHUB_STEP_SUMMARY
+          echo "## 🚀 VaultPace Android Release APK Ready" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Debug APK has been compiled, packaged, and verified." >> $GITHUB_STEP_SUMMARY
+          echo "- **Version:** \`${{ steps.package-apk.outputs.version }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Architecture:** \`arm64-v8a\` (Production R8 Shrunk + Hermes Engine)" >> $GITHUB_STEP_SUMMARY
+          echo "- **File Size:** \`${{ steps.package-apk.outputs.apk_size }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Android Widgets:** \`VaultGaugeWidget\` (2x2), \`VaultStatsWidget\` (2x2) & \`VaultActionsWidget\` (2x2) included" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 📱 How to Download & Install:" >> $GITHUB_STEP_SUMMARY
-          echo "1. Scroll down to the **Artifacts** section below." >> $GITHUB_STEP_SUMMARY
-          echo "2. Download **VaultPace-Android-APK**." >> $GITHUB_STEP_SUMMARY
-          echo "3. Open on your Android phone and install." >> $GITHUB_STEP_SUMMARY
+          echo "### 📥 How to Install:" >> $GITHUB_STEP_SUMMARY
+          echo "1. Go to the **Artifacts** section at the bottom of this run." >> $GITHUB_STEP_SUMMARY
+          echo "2. Download **VaultPace-${{ steps.package-apk.outputs.version }}-arm64.zip**." >> $GITHUB_STEP_SUMMARY
+          echo "3. Extract and tap \`VaultPace-${{ steps.package-apk.outputs.version }}-arm64.apk\` on your Android device to install." >> $GITHUB_STEP_SUMMARY

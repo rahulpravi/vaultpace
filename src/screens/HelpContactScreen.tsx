@@ -36,7 +36,7 @@ import {
 const BUY_ME_A_COFFEE_URL = 'https://buymeacoffee.com/YOUR_USERNAME';
 const OFFICIAL_WEBSITE_URL = 'https://vaultpace.vercel.app';
 const SUPPORT_EMAIL = 'rahulpravi14@gmail.com';
-const SUPPORT_MAILTO_URL = 'mailto:rahulpravi14@gmail.com?subject=VaultPace%20Support%20(v1.2.0)';
+const SUPPORT_MAILTO_URL = 'mailto:rahulpravi14@gmail.com?subject=VaultPace%20Support%20(v2.0.0)';
 
 interface FAQItem {
   id: string;
@@ -153,7 +153,7 @@ export const HelpContactScreen: React.FC<RootStackScreenProps<'HelpContact'>> = 
     triggerHaptic('success');
     const subject = encodeURIComponent(`VaultPace User Note [${Platform.OS.toUpperCase()}]`);
     const body = encodeURIComponent(
-      `Hello Developer,\n\nHere is my feedback/note:\n\n${feedbackText.trim()}\n\n---\nPlatform: ${Platform.OS} (v${Platform.Version})\nApp: VaultPace v1.2.0`
+      `Hello Developer,\n\nHere is my feedback/note:\n\n${feedbackText.trim()}\n\n---\nPlatform: ${Platform.OS} (v${Platform.Version})\nApp: VaultPace v2.0.0`
     );
     const url = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
 

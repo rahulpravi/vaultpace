@@ -376,6 +376,39 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
     selectedType,
   ]);
 
+  // Filtered Grand Total Summary Bar
+  const ledgerTotals = useMemo(() => {
+    let inflow = 0;
+    let outflow = 0;
+    let transfer = 0;
+
+    for (const tx of filtered) {
+      if (tx.transaction_type === 'income' || tx.transaction_type === 'borrow') {
+        inflow += tx.amount;
+      } else if (tx.transaction_type === 'expense' || tx.transaction_type === 'lend') {
+        outflow += tx.amount;
+      } else if (tx.transaction_type === 'transfer') {
+        transfer += tx.amount;
+      }
+    }
+
+    const hasActiveFilters = Boolean(
+      searchQuery.trim() || selectedMonth || selectedType || selectedAccId || selectedCatName
+    );
+
+    const isTransferOnly = selectedType === 'transfer';
+
+    return {
+      totalInflow: inflow,
+      totalOutflow: outflow,
+      netTotal: inflow - outflow,
+      transferTotal: transfer,
+      isTransferOnly,
+      hasActiveFilters,
+      recordCount: filtered.length,
+    };
+  }, [filtered, searchQuery, selectedMonth, selectedType, selectedAccId, selectedCatName]);
+
   // Dynamic preview match count for the Filter Modal
   const tempMatchCount = useMemo(() => {
     return transactions.filter((tx) => {
@@ -726,6 +759,131 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
             </ScrollView>
           </View>
         )}
+
+        {/* Filtered Grand Total Summary Bar */}
+        <View
+          style={[
+            styles.summaryBarCard,
+            { backgroundColor: colors.surface, borderColor: colors.border },
+          ]}
+        >
+          {/* Micro-row: Active filter label + Record Count */}
+          <View style={styles.summaryBarHeader}>
+            <View style={styles.summaryBarHeaderLeft}>
+              <View
+                style={[
+                  styles.summaryIndicatorDot,
+                  {
+                    backgroundColor: ledgerTotals.hasActiveFilters
+                      ? colors.accent
+                      : colors.textMuted,
+                  },
+                ]}
+              />
+              <Text style={[styles.summaryBarTitle, { color: colors.textMuted }]}>
+                {ledgerTotals.hasActiveFilters ? 'FILTERED TOTAL' : 'ALL RECORDS TOTAL'}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.summaryRecordPill,
+                { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+              ]}
+            >
+              <Text style={[styles.summaryRecordPillText, { color: colors.textMuted }]}>
+                {`${ledgerTotals.recordCount} ${ledgerTotals.recordCount === 1 ? 'record' : 'records'}`}
+              </Text>
+            </View>
+          </View>
+
+          {/* Metrics Row */}
+          {ledgerTotals.isTransferOnly ? (
+            <View style={styles.summaryTransferRow}>
+              <View style={styles.summaryMetricCol}>
+                <Text style={[styles.summaryMetricLabel, { color: colors.textSubtle }]}>
+                  TRANSFER VOLUME
+                </Text>
+                <Text style={[styles.summaryMetricValue, { color: '#6366F1' }]}>
+                  {formatCurrency(ledgerTotals.transferTotal, settings.default_currency)}
+                </Text>
+              </View>
+
+              <View style={[styles.summaryMetricDivider, { backgroundColor: colors.border }]} />
+
+              <View style={styles.summaryMetricCol}>
+                <Text style={[styles.summaryMetricLabel, { color: colors.textSubtle }]}>
+                  ACTIVITY
+                </Text>
+                <Text style={[styles.summaryMetricValue, { color: colors.text }]}>
+                  {`${ledgerTotals.recordCount} Completed`}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.summaryMetricsRow}>
+              {/* Inflow */}
+              <View style={styles.summaryMetricCol}>
+                <Text style={[styles.summaryMetricLabel, { color: colors.textSubtle }]}>
+                  INFLOW
+                </Text>
+                <Text
+                  style={[styles.summaryMetricValue, { color: '#10B981' }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {`+${formatCurrency(ledgerTotals.totalInflow, settings.default_currency)}`}
+                </Text>
+              </View>
+
+              <View style={[styles.summaryMetricDivider, { backgroundColor: colors.border }]} />
+
+              {/* Outflow */}
+              <View style={styles.summaryMetricCol}>
+                <Text style={[styles.summaryMetricLabel, { color: colors.textSubtle }]}>
+                  OUTFLOW
+                </Text>
+                <Text
+                  style={[styles.summaryMetricValue, { color: '#EF4444' }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {`-${formatCurrency(ledgerTotals.totalOutflow, settings.default_currency)}`}
+                </Text>
+              </View>
+
+              <View style={[styles.summaryMetricDivider, { backgroundColor: colors.border }]} />
+
+              {/* Net */}
+              <View style={styles.summaryMetricCol}>
+                <Text style={[styles.summaryMetricLabel, { color: colors.textSubtle }]}>
+                  NET TOTAL
+                </Text>
+                <Text
+                  style={[
+                    styles.summaryMetricValue,
+                    {
+                      color:
+                        ledgerTotals.netTotal > 0
+                          ? '#10B981'
+                          : ledgerTotals.netTotal < 0
+                          ? '#EF4444'
+                          : colors.text,
+                    },
+                  ]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {ledgerTotals.netTotal > 0
+                    ? `+${formatCurrency(ledgerTotals.netTotal, settings.default_currency)}`
+                    : ledgerTotals.netTotal < 0
+                    ? `-${formatCurrency(Math.abs(ledgerTotals.netTotal), settings.default_currency)}`
+                    : formatCurrency(0, settings.default_currency)}
+                </Text>
+              </View>
+            </View>
+          )}
+        </View>
       </View>
     ),
     [
@@ -741,6 +899,8 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
       getTypeLabel,
       openFilterModal,
       clearAllFilters,
+      ledgerTotals,
+      settings.default_currency,
     ]
   );
 
@@ -1463,5 +1623,76 @@ const styles = StyleSheet.create({
   applyBtnText: {
     fontSize: 14,
     fontWeight: '800',
+  },
+  summaryBarCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  summaryBarHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  summaryBarHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  summaryIndicatorDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  summaryBarTitle: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  summaryRecordPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  summaryRecordPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  summaryMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  summaryTransferRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+  },
+  summaryMetricCol: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  summaryMetricDivider: {
+    width: 1,
+    height: 24,
+    marginHorizontal: 4,
+  },
+  summaryMetricLabel: {
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    marginBottom: 2,
+    textTransform: 'uppercase',
+  },
+  summaryMetricValue: {
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: -0.2,
   },
 });

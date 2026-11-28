@@ -311,7 +311,7 @@ export async function exportTransactionsToPdf(data: ExportPdfData): Promise<stri
 
       <!-- Privacy & Verification Footer -->
       <div class="footer">
-        <div>VaultPace v1.0.0 • 100% Offline Client-Side SQLite Storage • Zero Cloud Telemetry</div>
+        <div>VaultPace v2.0.0 • 100% Offline Client-Side SQLite Storage • Zero Cloud Telemetry</div>
         <div>Page 1 of 1 • Official User Audit Report</div>
       </div>
     </body>

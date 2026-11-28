@@ -108,8 +108,27 @@ export interface UserSettings {
   notifications_enabled: boolean;
   haptics_enabled: boolean;
   is_balance_hidden?: boolean;
+  mask_widget_balances?: boolean;
   has_completed_onboarding?: boolean;
   auto_lock_interval?: AutoLockInterval;
+  payment_detector_enabled?: boolean;
+  payment_detector_mask_lockscreen?: boolean;
+  payment_detector_allowed_packages?: string[];
+}
+
+export interface DetectedPayment {
+  id: string;
+  amount: number; // In rupees, e.g. 250.00
+  type: 'expense' | 'income';
+  merchant: string;
+  bankHint: string;
+  sourcePackage: string;
+  rawTitle: string;
+  timestamp: number;
+  status: 'PENDING' | 'AUTO_APPROVED' | 'DISMISSED';
+  utr?: string;
+  suggestedCategoryId?: string;
+  suggestedWalletId?: string;
 }
 
 // React Navigation Types

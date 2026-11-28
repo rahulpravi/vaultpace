@@ -1,8 +1,13 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { StyleSheet, AppState, View, Text, Image } from 'react-native';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { StyleSheet, AppState, View, Text, Image, Linking, DeviceEventEmitter } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { NavigationContainer, DefaultTheme, DarkTheme } from '@react-navigation/native';
+import {
+  NavigationContainer,
+  DefaultTheme,
+  DarkTheme,
+  useNavigationContainerRef,
+} from '@react-navigation/native';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import * as SystemUI from 'expo-system-ui';
@@ -16,8 +21,14 @@ import { RootNavigator } from './src/navigation/RootNavigator';
 import { PinLockScreen } from './src/components/security/PinLockScreen';
 import { OnboardingSecurityModal } from './src/components/security/OnboardingSecurityModal';
 import { CustomAlertModal } from './src/components/common/CustomAlertModal';
+import { AddTransactionModal } from './src/components/domain/AddTransactionModal';
+import { PendingReviewModal } from './src/components/domain/PendingReviewModal';
+import { drainPaymentQueue, syncPaymentDetectorConfig } from './src/services/paymentDetectorService';
 import { useAppTheme } from './src/theme/useTheme';
 import { useStore } from './src/store/useStore';
+import { RootStackParamList } from './src/types';
+import { parseDeepLink } from './src/utils/deepLinkParser';
+import './src/widgets/widgetTaskHandler';
 
 // Prevent native splash screen from auto-hiding before theme and layouts are initialized
 SplashScreen.preventAutoHideAsync().catch(() => {
@@ -34,6 +45,118 @@ function AppContent() {
 
   const [splashFinished, setSplashFinished] = useState(false);
   const splashOpacity = useSharedValue(1);
+
+  const navigationRef = useNavigationContainerRef<RootStackParamList>();
+  const [quickAddModal, setQuickAddModal] = useState<{
+    isOpen: boolean;
+    mode: 'expense' | 'income';
+    initialAmount?: string | number;
+    initialNotes?: string;
+    initialBankHint?: string;
+    pendingId?: string;
+  }>({
+    isOpen: false,
+    mode: 'expense',
+  });
+  const [isPendingReviewOpen, setIsPendingReviewOpen] = useState(false);
+  const pendingDeepLinkRef = useRef<string | null>(null);
+
+  // Execute deep link routing strictly after authentication is verified
+  const executeDeepLink = useCallback(
+    (url: string) => {
+      try {
+        const intent = parseDeepLink(url);
+        if (!intent) return;
+
+        if (intent.type === 'add') {
+          setQuickAddModal({
+            isOpen: true,
+            mode: intent.mode,
+            initialAmount: intent.amount,
+            initialNotes: intent.note,
+            initialBankHint: intent.bankHint,
+            pendingId: intent.pendingId,
+          });
+        } else if (intent.type === 'pending') {
+          setIsPendingReviewOpen(true);
+        } else if (intent.type === 'debts') {
+          if (navigationRef.isReady()) {
+            navigationRef.navigate('Debts');
+          }
+        } else if (intent.type === 'ledger') {
+          if (navigationRef.isReady()) {
+            navigationRef.navigate('MainTabs', { screen: 'TransactionsTab' } as any);
+          }
+        } else if (intent.type === 'home') {
+          if (navigationRef.isReady()) {
+            navigationRef.navigate('MainTabs', { screen: 'HomeTab' } as any);
+          }
+        }
+      } catch {
+        // Fallback or ignore malformed URLs gracefully
+      }
+    },
+    [navigationRef]
+  );
+
+  const handleUnlockSuccess = useCallback(() => {
+    if (pendingDeepLinkRef.current) {
+      const pendingUrl = pendingDeepLinkRef.current;
+      pendingDeepLinkRef.current = null;
+      setTimeout(() => {
+        executeDeepLink(pendingUrl);
+      }, 150);
+    }
+  }, [executeDeepLink]);
+
+  // Execute pending deep link once lock state is cleared
+  useEffect(() => {
+    if (!isAppLocked && pendingDeepLinkRef.current) {
+      const pendingUrl = pendingDeepLinkRef.current;
+      pendingDeepLinkRef.current = null;
+      setTimeout(() => {
+        executeDeepLink(pendingUrl);
+      }, 150);
+    }
+  }, [isAppLocked, executeDeepLink]);
+
+  // Deep Link Listener with Strict Lock Screen Guard (never bypass lock)
+  useEffect(() => {
+    const handleUrl = (event: { url: string }) => {
+      const isLocked =
+        hasCompletedOnboarding &&
+        (settings.biometrics_enabled || settings.pin_lock_enabled) &&
+        isAppLocked;
+
+      if (isLocked) {
+        // Security gate: store in pending and KEEP lock screen active
+        pendingDeepLinkRef.current = event.url;
+      } else {
+        executeDeepLink(event.url);
+      }
+    };
+
+    // Cold start deep link check
+    Linking.getInitialURL()
+      .then((url) => {
+        if (url) {
+          handleUrl({ url });
+        }
+      })
+      .catch(() => {});
+
+    // Warm / background incoming deep link subscription
+    const sub = Linking.addEventListener('url', handleUrl);
+    return () => {
+      sub.remove();
+    };
+  }, [
+    hasCompletedOnboarding,
+    settings.biometrics_enabled,
+    settings.pin_lock_enabled,
+    isAppLocked,
+    executeDeepLink,
+  ]);
 
   // Synchronize native root window background color immediately (pure black for dark splash)
   useEffect(() => {
@@ -73,6 +196,7 @@ function AppContent() {
           }
         }
         backgroundTime = null;
+        drainPaymentQueue().catch(() => {});
       }
       lastState = nextAppState;
     });
@@ -88,6 +212,28 @@ function AppContent() {
     setIsAppLocked,
     hasCompletedOnboarding,
   ]);
+
+  // Synchronize Payment Detector Native Config & Drain Queue on launch / event emit
+  useEffect(() => {
+    syncPaymentDetectorConfig().catch(() => {});
+    drainPaymentQueue().catch(() => {});
+
+    const subDetected = DeviceEventEmitter.addListener('onPaymentDetected', () => {
+      drainPaymentQueue().catch(() => {});
+    });
+    const subSaved = DeviceEventEmitter.addListener('onPaymentQuickSaved', () => {
+      drainPaymentQueue().catch(() => {});
+    });
+    const subDismissed = DeviceEventEmitter.addListener('onPaymentDismissed', () => {
+      drainPaymentQueue().catch(() => {});
+    });
+
+    return () => {
+      subDetected.remove();
+      subSaved.remove();
+      subDismissed.remove();
+    };
+  }, []);
 
   const onLayoutRootView = useCallback(async () => {
     try {
@@ -123,11 +269,48 @@ function AppContent() {
 
   return (
     <View style={[styles.container, { backgroundColor }]} onLayout={onLayoutRootView}>
-      <NavigationContainer theme={navigationTheme}>
+      <NavigationContainer ref={navigationRef} theme={navigationTheme}>
         <StatusBar style={isDark ? 'light' : 'dark'} backgroundColor={backgroundColor} />
-        {isAppLocked && hasCompletedOnboarding ? <PinLockScreen /> : <RootNavigator />}
+        {isAppLocked && hasCompletedOnboarding ? (
+          <PinLockScreen onSuccess={handleUnlockSuccess} />
+        ) : (
+          <RootNavigator />
+        )}
         {!hasCompletedOnboarding && <OnboardingSecurityModal visible={!hasCompletedOnboarding} />}
         <CustomAlertModal />
+        <AddTransactionModal
+          visible={quickAddModal.isOpen}
+          initialType={quickAddModal.mode}
+          initialAmount={quickAddModal.initialAmount}
+          initialNotes={quickAddModal.initialNotes}
+          initialBankHint={quickAddModal.initialBankHint}
+          pendingId={quickAddModal.pendingId}
+          onClose={() =>
+            setQuickAddModal((prev) => ({
+              ...prev,
+              isOpen: false,
+              initialAmount: undefined,
+              initialNotes: undefined,
+              initialBankHint: undefined,
+              pendingId: undefined,
+            }))
+          }
+        />
+        <PendingReviewModal
+          visible={isPendingReviewOpen}
+          onClose={() => setIsPendingReviewOpen(false)}
+          onOpenEditModal={(payment) => {
+            setIsPendingReviewOpen(false);
+            setQuickAddModal({
+              isOpen: true,
+              mode: payment.type,
+              initialAmount: payment.amount,
+              initialNotes: payment.merchant,
+              initialBankHint: payment.bankHint,
+              pendingId: payment.id,
+            });
+          }}
+        />
       </NavigationContainer>
 
       {!splashFinished && (
