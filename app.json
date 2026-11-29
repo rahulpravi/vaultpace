@@ -133,8 +133,10 @@
             "buildArchs": [
               "arm64-v8a"
             ],
+            "useLegacyPackaging": true,
             "enableProguardInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
+            "enablePngCrunchInReleaseBuilds": true,
             "extraProguardRules": "-keep class com.reactnativeandroidwidget.** { *; }\n-keep class * extends com.reactnativeandroidwidget.RNWidgetProvider { *; }\n-keep class **.paymentlistener.** { *; }"
           }
         }

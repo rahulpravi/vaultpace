@@ -41,6 +41,19 @@ jobs:
       - name: Clean Expo Prebuild (Generate native Android with plugins & ProGuard)
         run: npx expo prebuild --platform android --clean --no-install
 
+      - name: Verify Native Plugins & ProGuard Integrity
+        run: |
+          echo "Verifying Payment Notification Listener..."
+          test -f android/app/src/main/java/com/vaultpace/app/paymentlistener/PaymentNotificationListenerService.kt || (echo "ERROR: PaymentNotificationListenerService.kt missing!" && exit 1)
+          grep -q "BIND_NOTIFICATION_LISTENER_SERVICE" android/app/src/main/AndroidManifest.xml || (echo "ERROR: BIND_NOTIFICATION_LISTENER_SERVICE missing in AndroidManifest.xml!" && exit 1)
+          grep -q "PaymentListenerPackage" android/app/src/main/java/com/vaultpace/app/MainApplication.kt || (echo "ERROR: PaymentListenerPackage missing in MainApplication.kt!" && exit 1)
+          echo "Verifying ProGuard Keep Rules..."
+          if ! grep -q "paymentlistener" android/app/proguard-rules.pro 2>/dev/null; then
+            echo "Notice: Appending keep rules to android/app/proguard-rules.pro..."
+            echo -e "\n-keep class com.reactnativeandroidwidget.** { *; }\n-keep class * extends com.reactnativeandroidwidget.RNWidgetProvider { *; }\n-keep class **.paymentlistener.** { *; }" >> android/app/proguard-rules.pro
+          fi
+          echo "Native plugins & ProGuard integrity verified successfully!"
+
       - name: Ensure Compatible Android NDK & CMake
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
@@ -77,7 +90,7 @@ jobs:
             export KEY_PASS="vaultpace"
           fi
 
-          # Inject release signingConfig into android/app/build.gradle
+          # Inject release signingConfig, single-arch ABI filters, and legacy packaging into android/app/build.gradle
           node -e '
             const fs = require("fs");
             const file = "android/app/build.gradle";
@@ -108,17 +121,42 @@ jobs:
               "$1signingConfigs.release"
             );
 
+            // 3. Enforce true single-architecture stripping (arm64-v8a only) inside defaultConfig
+            if (!content.includes("abiFilters")) {
+              content = content.replace(
+                /defaultConfig\s*\{/,
+                "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\"\n        }"
+              );
+              console.log("Injected ndk abiFilters arm64-v8a into defaultConfig");
+            }
+
+            // 4. Ensure packagingOptions jniLibs useLegacyPackaging = true for native lib compression
+            if (!content.includes("useLegacyPackaging")) {
+              if (content.includes("packagingOptions {")) {
+                content = content.replace(
+                  "packagingOptions {",
+                  "packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }"
+                );
+              } else {
+                content = content.replace(
+                  /android\s*\{/,
+                  "android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }"
+                );
+              }
+              console.log("Injected packagingOptions useLegacyPackaging = true");
+            }
+
             fs.writeFileSync(file, content);
-            console.log("Successfully injected release signing config into android/app/build.gradle");
+            console.log("Successfully patched android/app/build.gradle for optimal arm64 release build");
           '
 
       - name: Build Production Release APK with Gradle
         env:
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3072m -Dorg.gradle.daemon=false"
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=512m -Dorg.gradle.daemon=false"
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --stacktrace
 
       - name: Inspect & Package Release APK
         id: package-apk
