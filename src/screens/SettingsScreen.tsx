@@ -85,35 +85,55 @@ const WHITELIST_APPS = [
   },
 ];
 
-const SIMULATOR_PRESETS = [
+const SIMULATOR_PRESETS: {
+  title: string;
+  merchant: string;
+  text: string;
+  pkg: string;
+  rawTitle?: string;
+  isNegativeTest?: boolean;
+}[] = [
+  {
+    title: 'BHIM (Promo Ad - Negative Test)',
+    merchant: 'Ignored Promo Ad',
+    text: 'Pay electricity, postpaid, DTH, insurance or any bill of ₹100+',
+    rawTitle: "It's Hype Hour! Flat ₹5 cashback is LIVE 🔥",
+    pkg: 'in.org.npci.upiapp',
+    isNegativeTest: true,
+  },
   {
     title: 'Google Pay',
     merchant: 'Starbucks Coffee',
     text: 'Paid ₹350 to Starbucks Coffee via UPI',
+    rawTitle: 'Google Pay',
     pkg: 'com.google.android.apps.nbu.paisa.user',
   },
   {
     title: 'PhonePe',
     merchant: 'Rahul Sharma (Received)',
     text: 'Received ₹2,500 from Rahul Sharma via UPI. Ref UTR 412345678901',
+    rawTitle: 'PhonePe',
     pkg: 'com.phonepe.app',
   },
   {
     title: 'HDFC Bank SMS',
     merchant: 'Swiggy',
     text: 'Dear Customer, INR 1299.00 debited from a/c **4321 on 28-Nov-26 at Swiggy. UPI Ref 987654321012',
+    rawTitle: 'HDFC Bank Alert',
     pkg: 'com.google.android.apps.messaging',
   },
   {
     title: 'Paytm',
     merchant: 'Sharma General Store',
     text: 'Paid ₹180 to Sharma General Store',
+    rawTitle: 'Paytm',
     pkg: 'net.one97.paytm',
   },
   {
     title: 'Slice',
     merchant: 'Uber Ride',
     text: 'Spent ₹550 at Uber with Slice Card',
+    rawTitle: 'Slice Card',
     pkg: 'org.onebanc.slice',
   },
 ];
@@ -619,23 +639,40 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
     setIsSimulatorModalOpen(false);
     triggerHaptic('medium');
     try {
+      const titleToPass = preset.rawTitle || preset.title;
       const ok = await PaymentDetectorNative.simulateTestNotification(
-        preset.title,
+        titleToPass,
         preset.text,
         preset.pkg
       );
-      if (ok) {
-        showAlert({
-          type: 'success',
-          title: 'Simulated Payment Alert',
-          message: `Dispatched test notification from ${preset.title}. Check your device notifications or the Home review banner.`,
-        });
+      if (preset.isNegativeTest) {
+        if (!ok) {
+          showAlert({
+            type: 'success',
+            title: 'Negative Test Passed! 🎉',
+            message: 'Promotional notification was safely rejected by the filter. No bogus transaction was created!',
+          });
+        } else {
+          showAlert({
+            type: 'error',
+            title: 'Filter Bypass Warning',
+            message: 'The promotional notification passed the filter. Check filter rules.',
+          });
+        }
       } else {
-        showAlert({
-          type: 'warning',
-          title: 'Simulation Dispatched',
-          message: 'Simulated alert was triggered. Ensure the detector is enabled and notifications are allowed.',
-        });
+        if (ok) {
+          showAlert({
+            type: 'success',
+            title: 'Simulated Payment Alert',
+            message: `Dispatched test notification from ${preset.title}. Check your device notifications or the Home review banner.`,
+          });
+        } else {
+          showAlert({
+            type: 'warning',
+            title: 'Simulation Dispatched',
+            message: 'Simulated alert was triggered. Ensure the detector is enabled and notifications are allowed.',
+          });
+        }
       }
     } catch {
       showAlert({
@@ -1832,7 +1869,12 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
                   ]}
                 >
                   <View style={styles.presetTopRow}>
-                    <Text style={[styles.presetAppTag, { color: colors.accent }]}>
+                    <Text
+                      style={[
+                        styles.presetAppTag,
+                        { color: preset.isNegativeTest ? colors.danger : colors.accent },
+                      ]}
+                    >
                       {preset.title}
                     </Text>
                     <Text style={[styles.presetMerchant, { color: colors.text }]}>

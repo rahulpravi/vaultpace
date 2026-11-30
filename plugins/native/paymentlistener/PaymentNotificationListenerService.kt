@@ -139,6 +139,82 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    /**
+     * Layer 1: Native Android Promo Metadata Filter
+     * Inspects sbn.notification and its extras Bundle before any text parsing.
+     * Returns true if promotional/marketing metadata signals are detected.
+     */
+    private fun isPromotionalNotification(sbn: StatusBarNotification): Boolean {
+        val notification = sbn.notification ?: return false
+
+        // 1. Promo Category
+        if (notification.category == Notification.CATEGORY_PROMO || notification.category == "promo") {
+            return true
+        }
+
+        val extras = notification.extras
+        if (extras != null) {
+            // 2. Banner / BigPicture Image Attached
+            val hasPicture = extras.containsKey(Notification.EXTRA_PICTURE)
+            val hasPictureIcon = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                extras.containsKey(Notification.EXTRA_PICTURE_ICON)
+            } else {
+                extras.containsKey("android.pictureIcon")
+            }
+            val isBigPictureTemplate = extras.getString(Notification.EXTRA_TEMPLATE)
+                ?.contains("BigPictureStyle", ignoreCase = true) == true
+
+            if (hasPicture || hasPictureIcon || isBigPictureTemplate) {
+                return true
+            }
+
+            // 3. Countdown Timer / Chronometer
+            val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+            val chronometerCountDown = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
+            } else {
+                extras.getBoolean("android.chronometerCountDown", false)
+            }
+
+            if (showChronometer || chronometerCountDown) {
+                return true
+            }
+        }
+
+        // 4. Promotional Channel ID (API 26+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channelId = notification.channelId?.lowercase(Locale.ROOT)
+            if (channelId != null) {
+                val promoChannelTerms = listOf(
+                    "promo", "promotion", "marketing", "offer", "campaign",
+                    "reward", "deal", "engagement", "clevertap", "moengage",
+                    "webengage", "onesignal", "braze"
+                )
+                if (promoChannelTerms.any { channelId.contains(it) }) {
+                    return true
+                }
+            }
+        }
+
+        // 5. Promotional Action Buttons
+        val actions = notification.actions
+        if (actions != null && actions.isNotEmpty()) {
+            val promoActionKeywords = listOf(
+                "claim", "grab", "avail", "redeem", "shop now", "pay now",
+                "buy now", "order now", "book now", "explore", "unlock",
+                "spin", "win", "activate", "apply"
+            )
+            for (action in actions) {
+                val actionTitle = action.title?.toString()?.lowercase(Locale.ROOT) ?: continue
+                if (promoActionKeywords.any { actionTitle.contains(it) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         if (sbn == null) return
@@ -158,6 +234,11 @@ class PaymentNotificationListenerService : NotificationListenerService() {
 
         val allowedSet = prefs.getStringSet("allowedPackages", null)
         if (allowedSet != null && allowedSet.isNotEmpty() && !allowedSet.contains(pkg)) {
+            return
+        }
+
+        // Layer 1: Native Android Promo Metadata Filter (Run BEFORE Parsing Text)
+        if (isPromotionalNotification(sbn)) {
             return
         }
 
