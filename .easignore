@@ -1,0 +1,10 @@
+node_modules/
+android/
+ios/
+build-output/
+.expo/
+.git/
+*.apk
+*.aab
+*.zip
+*.keystore
