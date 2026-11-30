@@ -33,18 +33,22 @@ import {
   ArrowDownLeft,
   ChevronDown,
   ShieldCheck,
+  Bell,
+  ArrowRight,
 } from 'lucide-react-native';
 
 interface PendingReviewModalProps {
   visible: boolean;
   onClose: () => void;
   onOpenEditModal: (payment: DetectedPayment) => void;
+  onNavigateSettings?: () => void;
 }
 
 export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
   visible,
   onClose,
   onOpenEditModal,
+  onNavigateSettings,
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useAppTheme();
@@ -212,13 +216,76 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
           >
             {pendingPayments.length === 0 ? (
               <View style={styles.emptyWrap}>
-                <View style={[styles.emptyIconWrap, { backgroundColor: colors.accentLight }]}>
-                  <ShieldCheck size={36} color={colors.accent} />
+                <View
+                  style={[
+                    styles.emptyIconWrap,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(16, 185, 129, 0.12)'
+                        : 'rgba(5, 150, 105, 0.10)',
+                      borderColor: 'rgba(16, 185, 129, 0.25)',
+                      borderWidth: 1,
+                    },
+                  ]}
+                >
+                  <Bell size={32} color={isDark ? '#10B981' : '#059669'} strokeWidth={2.2} />
                 </View>
                 <Text style={[styles.emptyTitle, { color: colors.text }]}>All Caught Up</Text>
                 <Text style={[styles.emptySubtitle, { color: colors.textMuted }]}>
-                  No pending payments to review. VaultPace is listening in the background for new UPI alerts.
+                  No unreviewed payment notifications right now.
                 </Text>
+
+                {/* Status indicator: Active vs Disabled */}
+                <View
+                  style={[
+                    styles.detectorStatusCard,
+                    {
+                      backgroundColor: colors.surfaceSubtle,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.detectorStatusLeft}>
+                    <View
+                      style={[
+                        styles.detectorStatusDot,
+                        {
+                          backgroundColor: settings.payment_detector_enabled
+                            ? '#10B981'
+                            : colors.textSubtle,
+                        },
+                      ]}
+                    />
+                    <Text style={[styles.detectorStatusText, { color: colors.text }]}>
+                      Detector:{' '}
+                      <Text
+                        style={{
+                          fontWeight: '700',
+                          color: settings.payment_detector_enabled
+                            ? isDark
+                              ? '#34D399'
+                              : '#059669'
+                            : colors.textMuted,
+                        }}
+                      >
+                        {settings.payment_detector_enabled ? 'Active (Listening)' : 'Disabled'}
+                      </Text>
+                    </Text>
+                  </View>
+
+                  {!settings.payment_detector_enabled && onNavigateSettings && (
+                    <TouchableOpacity
+                      activeOpacity={0.7}
+                      onPress={onNavigateSettings}
+                      style={[styles.enableDetectorBtn, { backgroundColor: colors.accentLight }]}
+                    >
+                      <Text style={[styles.enableDetectorBtnText, { color: colors.accent }]}>
+                        Settings
+                      </Text>
+                      <ArrowRight size={12} color={colors.accent} strokeWidth={2.5} />
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
             ) : (
               pendingPayments.map((payment) => {
@@ -582,6 +649,45 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: 'center',
     lineHeight: 18,
+  },
+  detectorStatusCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    width: '100%',
+    maxWidth: 320,
+  },
+  detectorStatusLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  detectorStatusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  detectorStatusText: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  enableDetectorBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  enableDetectorBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
   card: {
     borderRadius: 18,

@@ -28,6 +28,7 @@ import {
   Coins,
   Eye,
   EyeOff,
+  Bell,
 } from 'lucide-react-native';
 
 export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) => {
@@ -184,12 +185,12 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
     setEditingTransaction(null);
   }, []);
 
-  const latestPendingPayment = useMemo(() => {
-    return pendingDetectedPayments && pendingDetectedPayments.length > 0
-      ? pendingDetectedPayments[0]
-      : null;
-  }, [pendingDetectedPayments]);
+  const handleOpenPendingReview = useCallback(() => {
+    triggerHaptic('light');
+    setIsPendingReviewOpen(true);
+  }, []);
 
+  const pendingCount = pendingDetectedPayments ? pendingDetectedPayments.length : 0;
   const activeBudget = budgets[0];
 
   return (
@@ -207,7 +208,7 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
         ]}
       >
         {/* =========================================================================
-            Brand App Bar with VaultPace Logo
+            Brand App Bar with VaultPace Logo & Top Notification Bell
             ========================================================================= */}
         <View style={styles.brandRow}>
           <View style={styles.brandLeft}>
@@ -216,77 +217,64 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
               style={styles.logoImage}
               resizeMode="contain"
             />
-            <View>
-              <Text style={[styles.brandTitle, { color: colors.text }]}>VaultPace</Text>
-              <Text style={[styles.brandSubtitle, { color: colors.textMuted }]}>
+            <View style={styles.brandTitleWrap}>
+              <Text numberOfLines={1} style={[styles.brandTitle, { color: colors.text }]}>
+                VaultPace
+              </Text>
+              <Text numberOfLines={1} style={[styles.brandSubtitle, { color: colors.textMuted }]}>
                 Private Financial Tracker
               </Text>
             </View>
           </View>
 
-          <View style={[styles.privacyBadge, { backgroundColor: colors.accentLight }]}>
-            <ShieldCheck size={12} color={colors.accent} />
-            <Text style={[styles.privacyBadgeText, { color: colors.accent }]}>
-              Local & Private
-            </Text>
+          <View style={styles.brandRight}>
+            <View style={[styles.privacyBadge, { backgroundColor: colors.accentLight }]}>
+              <ShieldCheck size={12} color={colors.accent} />
+              <Text style={[styles.privacyBadgeText, { color: colors.accent }]}>
+                Local & Private
+              </Text>
+            </View>
+
+            {/* Notification Bell Button */}
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={handleOpenPendingReview}
+              accessibilityLabel={`Notifications, ${pendingCount} pending payment${pendingCount === 1 ? '' : 's'}`}
+              accessibilityRole="button"
+              style={[
+                styles.bellBtn,
+                {
+                  backgroundColor: isDark
+                    ? 'rgba(16, 185, 129, 0.12)'
+                    : 'rgba(5, 150, 105, 0.10)',
+                  borderColor: 'rgba(16, 185, 129, 0.30)',
+                },
+              ]}
+            >
+              <Bell
+                size={18}
+                strokeWidth={2.2}
+                color={isDark ? '#10B981' : '#059669'}
+              />
+
+              {/* State B: Red Circular Count Badge */}
+              {pendingCount > 0 && (
+                <View
+                  style={[
+                    styles.bellBadge,
+                    {
+                      borderColor: colors.background, // 1.5px border matching header bg so it pops
+                    },
+                  ]}
+                >
+                  <Text style={styles.bellBadgeText}>
+                    {pendingCount > 99 ? '99+' : String(pendingCount)}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
           </View>
         </View>
-
-        {/* =========================================================================
-            Smart Payment Detector Review Inbox Banner
-            ========================================================================= */}
-        {pendingDetectedPayments.length > 0 && (
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => {
-              triggerHaptic('light');
-              setIsPendingReviewOpen(true);
-            }}
-            style={[
-              styles.pendingBannerCard,
-              {
-                backgroundColor: isDark ? 'rgba(16, 185, 129, 0.12)' : '#ECFDF5',
-                borderColor: isDark ? 'rgba(16, 185, 129, 0.35)' : '#A7F3D0',
-              },
-            ]}
-          >
-            <View style={styles.pendingBannerLeft}>
-              <View style={[styles.pendingIconWrap, { backgroundColor: '#10B981' }]}>
-                <Coins size={16} color="#FFFFFF" strokeWidth={2.5} />
-              </View>
-              <View style={styles.pendingTextWrap}>
-                <View style={styles.pendingHeaderRow}>
-                  <Text style={[styles.pendingBannerTitle, { color: isDark ? '#FFFFFF' : '#065F46' }]}>
-                    {pendingDetectedPayments.length} Payment{pendingDetectedPayments.length > 1 ? 's' : ''} Detected
-                  </Text>
-                  <View style={[styles.pendingPill, { backgroundColor: '#10B981' }]}>
-                    <Text style={styles.pendingPillText}>Action Needed</Text>
-                  </View>
-                </View>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.pendingBannerSubtitle, { color: isDark ? '#A7F3D0' : '#047857' }]}
-                >
-                  {latestPendingPayment
-                    ? `${latestPendingPayment.merchant} • ${
-                        settings.is_balance_hidden
-                          ? '••••••'
-                          : formatCurrency(
-                              Math.round(latestPendingPayment.amount * 100),
-                              settings.default_currency
-                            )
-                      }`
-                    : 'Tap to review and add to ledger'}
-                </Text>
-              </View>
-            </View>
-
-            <View style={[styles.pendingReviewBtn, { backgroundColor: '#10B981' }]}>
-              <Text style={styles.pendingReviewBtnText}>Review</Text>
-              <ArrowRight size={13} color="#FFFFFF" strokeWidth={2.5} />
-            </View>
-          </TouchableOpacity>
-        )}
 
         {/* =========================================================================
             Top Net Worth Summary / Active Wallet Balance
@@ -534,6 +522,10 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
           setEditingTransaction(null);
           setPendingEditPayment(payment);
         }}
+        onNavigateSettings={() => {
+          setIsPendingReviewOpen(false);
+          navigation.navigate('SettingsTab');
+        }}
       />
     </View>
   );
@@ -557,6 +549,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    flex: 1,
+    marginRight: 8,
   },
   logoImage: {
     width: 38,
@@ -750,71 +744,42 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     marginTop: 2,
   },
-  pendingBannerCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    marginBottom: 16,
-    gap: 10,
-  },
-  pendingBannerLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    flex: 1,
-  },
-  pendingIconWrap: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  pendingTextWrap: {
-    flex: 1,
-  },
-  pendingHeaderRow: {
+  brandRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 3,
   },
-  pendingBannerTitle: {
-    fontSize: 14,
-    fontWeight: '800',
-    letterSpacing: -0.2,
+  brandTitleWrap: {
+    flexShrink: 1,
   },
-  pendingPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  pendingPillText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: '800',
-    letterSpacing: 0.3,
-    textTransform: 'uppercase',
-  },
-  pendingBannerSubtitle: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  pendingReviewBtn: {
-    flexDirection: 'row',
+  bellBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1,
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 12,
+    justifyContent: 'center',
+    position: 'relative',
   },
-  pendingReviewBtnText: {
+  bellBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#EF4444',
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 3,
+  },
+  bellBadgeText: {
     color: '#FFFFFF',
-    fontSize: 12,
+    fontSize: 10,
     fontWeight: '700',
+    textAlign: 'center',
+    includeFontPadding: false,
+    lineHeight: 12,
   },
 });
