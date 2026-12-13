@@ -49,11 +49,14 @@ function AppContent() {
   const navigationRef = useNavigationContainerRef<RootStackParamList>();
   const [quickAddModal, setQuickAddModal] = useState<{
     isOpen: boolean;
-    mode: 'expense' | 'income';
+    mode: 'expense' | 'income' | 'transfer';
     initialAmount?: string | number;
     initialNotes?: string;
     initialBankHint?: string;
+    initialFromWalletId?: string;
+    initialToWalletId?: string;
     pendingId?: string;
+    pendingPairedIds?: string[];
   }>({
     isOpen: false,
     mode: 'expense',
@@ -75,6 +78,8 @@ function AppContent() {
             initialAmount: intent.amount,
             initialNotes: intent.note,
             initialBankHint: intent.bankHint,
+            initialFromWalletId: intent.fromWalletId,
+            initialToWalletId: intent.toWalletId,
             pendingId: intent.pendingId,
           });
         } else if (intent.type === 'pending') {
@@ -284,7 +289,10 @@ function AppContent() {
           initialAmount={quickAddModal.initialAmount}
           initialNotes={quickAddModal.initialNotes}
           initialBankHint={quickAddModal.initialBankHint}
+          initialFromWalletId={quickAddModal.initialFromWalletId}
+          initialToWalletId={quickAddModal.initialToWalletId}
           pendingId={quickAddModal.pendingId}
+          pendingPairedIds={quickAddModal.pendingPairedIds}
           onClose={() =>
             setQuickAddModal((prev) => ({
               ...prev,
@@ -292,7 +300,10 @@ function AppContent() {
               initialAmount: undefined,
               initialNotes: undefined,
               initialBankHint: undefined,
+              initialFromWalletId: undefined,
+              initialToWalletId: undefined,
               pendingId: undefined,
+              pendingPairedIds: undefined,
             }))
           }
         />
@@ -307,8 +318,17 @@ function AppContent() {
               initialAmount: payment.amount,
               initialNotes: payment.merchant,
               initialBankHint: payment.bankHint,
+              initialFromWalletId: payment.suggestedWalletId,
+              initialToWalletId: payment.suggestedToWalletId,
               pendingId: payment.id,
+              pendingPairedIds: payment.pairedIds,
             });
+          }}
+          onNavigateSettings={() => {
+            setIsPendingReviewOpen(false);
+            if (navigationRef.isReady()) {
+              navigationRef.navigate('MainTabs', { screen: 'SettingsTab' } as any);
+            }
           }}
         />
       </NavigationContainer>

@@ -13,10 +13,19 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppTheme } from '../theme/useTheme';
-import { useStore, formatCurrency, getCurrencySymbol, sortCategoriesWithOtherLast } from '../store/useStore';
+import {
+  useStore,
+  formatCurrency,
+  getCurrencySymbol,
+  sortCategoriesWithOtherLast,
+  DEFAULT_SELF_TRANSFER_KEYWORDS,
+} from '../store/useStore';
 import { showAlert } from '../store/useAlertStore';
 import { TransactionRow } from '../components/domain/TransactionRow';
 import { AddTransactionModal } from '../components/domain/AddTransactionModal';
+import { ConvertToTransferModal } from '../components/domain/ConvertToTransferModal';
+import { CleanSelfTransfersModal } from '../components/domain/CleanSelfTransfersModal';
+import { scanHistoricalSelfTransfers } from '../services/transferCleanupService';
 import { PinVerificationModal } from '../components/security/PinVerificationModal';
 import { BottomTabProps } from '../navigation/types';
 import { Transaction } from '../types';
@@ -32,6 +41,7 @@ import {
   Layers,
   Wallet,
   Tag,
+  ArrowLeftRight,
 } from 'lucide-react-native';
 import { exportTransactionsToPdf } from '../utils/exportPdf';
 
@@ -102,7 +112,17 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
 
   // Other Modals & Stable Callbacks
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
+  const [convertingTransaction, setConvertingTransaction] = useState<Transaction | null>(null);
+  const [isCleanTransfersOpen, setIsCleanTransfersOpen] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+
+  const selfIdentifiers =
+    settings.self_transfer_identifiers ?? DEFAULT_SELF_TRANSFER_KEYWORDS;
+
+  const cleanCandidatesCount = useMemo(() => {
+    if (userAccounts.length < 2) return 0;
+    return scanHistoricalSelfTransfers(transactions, userAccounts, selfIdentifiers).length;
+  }, [transactions, userAccounts, selfIdentifiers]);
   const [pinModalConfig, setPinModalConfig] = useState<{
     visible: boolean;
     title: string;
@@ -123,34 +143,64 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
   const handleEditTransaction = useCallback(
     (item: Transaction) => {
       triggerHaptic('light');
+      const canConvert =
+        (item.transaction_type === 'expense' || item.transaction_type === 'income') &&
+        !item.is_settlement &&
+        userAccounts.length >= 2;
+
+      const actionButtons: any[] = [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Edit',
+          onPress: () => {
+            if (hasSecurityLock) {
+              setPinModalConfig({
+                visible: true,
+                title: 'Authorize Edit',
+                subtitle: 'Enter your 4-digit PIN to edit this transaction.',
+                actionType: 'primary',
+                onSuccess: () => {
+                  setEditingTransaction(item);
+                },
+              });
+            } else {
+              setEditingTransaction(item);
+            }
+          },
+        },
+      ];
+
+      if (canConvert) {
+        actionButtons.splice(1, 0, {
+          text: '↔ Convert to Transfer',
+          onPress: () => {
+            if (hasSecurityLock) {
+              setPinModalConfig({
+                visible: true,
+                title: 'Authorize Conversion',
+                subtitle: 'Enter your 4-digit PIN to convert this record to a transfer.',
+                actionType: 'primary',
+                onSuccess: () => {
+                  setConvertingTransaction(item);
+                },
+              });
+            } else {
+              setConvertingTransaction(item);
+            }
+          },
+        });
+      }
+
       showAlert({
         type: 'info',
-        title: 'Edit Transaction',
-        message: 'Do you want to edit this transaction record?',
-        buttons: [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Edit',
-            onPress: () => {
-              if (hasSecurityLock) {
-                setPinModalConfig({
-                  visible: true,
-                  title: 'Authorize Edit',
-                  subtitle: 'Enter your 4-digit PIN to edit this transaction.',
-                  actionType: 'primary',
-                  onSuccess: () => {
-                    setEditingTransaction(item);
-                  },
-                });
-              } else {
-                setEditingTransaction(item);
-              }
-            },
-          },
-        ],
+        title: 'Transaction Options',
+        message: canConvert
+          ? 'Edit this record or convert it to a wallet-to-wallet self-transfer.'
+          : 'Do you want to edit this transaction record?',
+        buttons: actionButtons,
       });
     },
-    [hasSecurityLock]
+    [hasSecurityLock, userAccounts.length]
   );
 
   const handleDeleteTransaction = useCallback(
@@ -396,7 +446,9 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
       searchQuery.trim() || selectedMonth || selectedType || selectedAccId || selectedCatName
     );
 
-    const isTransferOnly = selectedType === 'transfer';
+    const isTransferOnly =
+      selectedType === 'transfer' ||
+      (filtered.length > 0 && inflow === 0 && outflow === 0 && transfer > 0);
 
     return {
       totalInflow: inflow,
@@ -538,6 +590,7 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
             transaction={tx}
             category={categoryMap.get(tx.category_id || '')}
             account={accountMap.get(tx.account_id)}
+            toAccount={tx.to_account_id ? accountMap.get(tx.to_account_id) : undefined}
             onDelete={handleDeleteTransaction}
             onPress={handleEditTransaction}
             isPrivacyMode={false}
@@ -627,6 +680,63 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
               </View>
             )}
           </TouchableOpacity>
+        </View>
+
+        {/* Subtle Clean Transfers Scanner Bar */}
+        <View style={styles.cleanBarRow}>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => {
+              triggerHaptic('light');
+              setIsCleanTransfersOpen(true);
+            }}
+            style={[
+              styles.cleanTransfersBtn,
+              {
+                backgroundColor:
+                  cleanCandidatesCount > 0 ? 'rgba(14, 165, 233, 0.12)' : colors.surface,
+                borderColor:
+                  cleanCandidatesCount > 0 ? 'rgba(14, 165, 233, 0.40)' : colors.border,
+              },
+            ]}
+          >
+            <ArrowLeftRight
+              size={13}
+              color={cleanCandidatesCount > 0 ? (isDark ? '#38BDF8' : '#0284C7') : colors.textMuted}
+              strokeWidth={2.3}
+            />
+            <Text
+              style={[
+                styles.cleanTransfersBtnText,
+                {
+                  color:
+                    cleanCandidatesCount > 0
+                      ? isDark
+                        ? '#38BDF8'
+                        : '#0284C7'
+                      : colors.textMuted,
+                },
+              ]}
+            >
+              Clean Transfers
+            </Text>
+            {cleanCandidatesCount > 0 && (
+              <View
+                style={[
+                  styles.cleanCountPill,
+                  { backgroundColor: isDark ? '#38BDF8' : '#0284C7' },
+                ]}
+              >
+                <Text style={styles.cleanCountPillText}>{cleanCandidatesCount}</Text>
+              </View>
+            )}
+          </TouchableOpacity>
+
+          <Text style={[styles.cleanHintText, { color: colors.textSubtle }]} numberOfLines={1}>
+            {cleanCandidatesCount > 0
+              ? `${cleanCandidatesCount} historical match${cleanCandidatesCount === 1 ? '' : 'es'} found`
+              : 'Scan pairs & self-transfers'}
+          </Text>
         </View>
 
         {/* Compact Active Filter Pills Row */}
@@ -901,6 +1011,8 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
       clearAllFilters,
       ledgerTotals,
       settings.default_currency,
+      cleanCandidatesCount,
+      isDark,
     ]
   );
 
@@ -1306,6 +1418,19 @@ export const TransactionsScreen: React.FC<BottomTabProps<'TransactionsTab'>> = (
         onClose={() => setEditingTransaction(null)}
       />
 
+      {/* Single-Entry Convert to Transfer Modal */}
+      <ConvertToTransferModal
+        visible={Boolean(convertingTransaction)}
+        transaction={convertingTransaction}
+        onClose={() => setConvertingTransaction(null)}
+      />
+
+      {/* Batch Historical Self-Transfer Scanner Modal */}
+      <CleanSelfTransfersModal
+        visible={isCleanTransfersOpen}
+        onClose={() => setIsCleanTransfersOpen(false)}
+      />
+
       {/* Reusable Security PIN Verification Modal */}
       <PinVerificationModal
         visible={pinModalConfig.visible}
@@ -1399,6 +1524,45 @@ const styles = StyleSheet.create({
   filterBadgeText: {
     fontSize: 10,
     fontWeight: '800',
+  },
+  cleanBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 10,
+  },
+  cleanTransfersBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  cleanTransfersBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  cleanCountPill: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cleanCountPillText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  cleanHintText: {
+    fontSize: 11,
+    fontWeight: '500',
+    flex: 1,
+    textAlign: 'right',
   },
   activePillsContainer: {
     marginBottom: 12,

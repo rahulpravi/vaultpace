@@ -3,10 +3,12 @@ import * as Linking from 'expo-linking';
 export type DeepLinkIntent =
   | {
       type: 'add';
-      mode: 'expense' | 'income';
+      mode: 'expense' | 'income' | 'transfer';
       amount?: string;
       note?: string;
       bankHint?: string;
+      fromWalletId?: string;
+      toWalletId?: string;
       pendingId?: string;
     }
   | { type: 'pending' }
@@ -39,7 +41,8 @@ export function parseDeepLink(url: string | null | undefined): DeepLinkIntent | 
 
     // Extract mode parameter safely
     const rawMode = extractQueryParam(parsed.queryParams?.mode)?.toLowerCase();
-    const modeParam = rawMode === 'income' ? 'income' : 'expense';
+    const modeParam: 'expense' | 'income' | 'transfer' =
+      rawMode === 'income' ? 'income' : rawMode === 'transfer' ? 'transfer' : 'expense';
 
     if (
       combinedToken === 'add' ||
@@ -53,6 +56,8 @@ export function parseDeepLink(url: string | null | undefined): DeepLinkIntent | 
         amount: extractQueryParam(parsed.queryParams?.amount),
         note: extractQueryParam(parsed.queryParams?.note),
         bankHint: extractQueryParam(parsed.queryParams?.bankHint),
+        fromWalletId: extractQueryParam(parsed.queryParams?.fromWalletId),
+        toWalletId: extractQueryParam(parsed.queryParams?.toWalletId),
         pendingId: extractQueryParam(parsed.queryParams?.pendingId),
       };
     }

@@ -169,6 +169,12 @@ export const DEFAULT_ALLOWED_PACKAGES = [
   'com.android.mms', // Default SMS
 ];
 
+export const DEFAULT_SELF_TRANSFER_KEYWORDS = [
+  'self',
+  'atm',
+  'cash withdrawal',
+];
+
 export const DEFAULT_SETTINGS: UserSettings = {
   theme_mode: 'light',
   accent_color: 'emerald',
@@ -185,6 +191,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   payment_detector_enabled: false,
   payment_detector_mask_lockscreen: false,
   payment_detector_allowed_packages: DEFAULT_ALLOWED_PACKAGES,
+  self_transfer_identifiers: DEFAULT_SELF_TRANSFER_KEYWORDS,
 };
 
 function calculateBalances(accounts: Account[], transactions: Transaction[]): Account[] {
@@ -231,11 +238,15 @@ function calculateBalances(accounts: Account[], transactions: Transaction[]): Ac
       txMap[tx.account_id].count += 1;
     } else if (tx.transaction_type === 'transfer') {
       if (txMap[tx.account_id]) {
-        txMap[tx.account_id].transferOut += tx.amount;
+        if (!tx.skip_from_balance) {
+          txMap[tx.account_id].transferOut += tx.amount;
+        }
         txMap[tx.account_id].count += 1;
       }
-      if (tx.to_account_id && txMap[tx.to_account_id]) {
-        txMap[tx.to_account_id].transferIn += tx.amount;
+      if (tx.to_account_id && txMap[tx.to_account_id] && tx.to_account_id !== tx.account_id) {
+        if (!tx.skip_to_balance) {
+          txMap[tx.to_account_id].transferIn += tx.amount;
+        }
         txMap[tx.to_account_id].count += 1;
       }
     } else if (tx.transaction_type === 'borrow') {
@@ -290,6 +301,29 @@ interface TrackerStore {
   addTransaction: (tx: Omit<Transaction, 'id' | 'created_at'>) => Transaction;
   updateTransaction: (id: string, updates: Partial<Transaction>) => void;
   deleteTransaction: (id: string) => void;
+  mergeTransactionsToTransfer: (
+    fromTxId: string,
+    toTxId: string,
+    customNotes?: string
+  ) => Transaction | null;
+  convertSingleTransactionToTransfer: (
+    txId: string,
+    counterpartAccountId: string,
+    updateCounterpartBalance: boolean,
+    customNotes?: string
+  ) => Transaction | null;
+  cleanSelfTransfersBatch: (
+    actions: Array<
+      | { kind: 'pair'; fromTxId: string; toTxId: string; customNotes?: string }
+      | {
+          kind: 'single';
+          txId: string;
+          counterpartAccountId: string;
+          updateCounterpartBalance: boolean;
+          customNotes?: string;
+        }
+    >
+  ) => number;
   settleDebt: (id: string, settlementAccountId: string, partialAmountCents?: number) => void;
   settlePersonBalance: (
     contactName: string,
@@ -465,6 +499,208 @@ export const useStore = create<TrackerStore>()(
           transactions: updatedTxList,
           accounts: updatedAccounts,
         });
+      },
+
+      mergeTransactionsToTransfer: (fromTxId, toTxId, customNotes) => {
+        const currentTxs = get().transactions;
+        const currentAccounts = get().accounts;
+        const fromTx = currentTxs.find((t) => t.id === fromTxId);
+        const toTx = currentTxs.find((t) => t.id === toTxId);
+
+        if (
+          !fromTx ||
+          !toTx ||
+          fromTx.id === toTx.id ||
+          fromTx.account_id === toTx.account_id
+        ) {
+          return null;
+        }
+
+        const fromAcc = currentAccounts.find((a) => a.id === fromTx.account_id);
+        const toAcc = currentAccounts.find((a) => a.id === toTx.account_id);
+
+        const preferredNote =
+          customNotes?.trim() ||
+          fromTx.notes?.trim() ||
+          toTx.notes?.trim() ||
+          `Self Transfer • ${fromAcc?.name || 'Wallet'} → ${toAcc?.name || 'Wallet'}`;
+
+        const mergedTx: Transaction = {
+          id: `tx-tr-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          account_id: fromTx.account_id,
+          to_account_id: toTx.account_id,
+          category_id: undefined,
+          amount: fromTx.amount,
+          transaction_type: 'transfer',
+          transaction_date: fromTx.transaction_date || toTx.transaction_date,
+          transaction_time: fromTx.transaction_time || toTx.transaction_time,
+          notes: preferredNote,
+          created_at: fromTx.created_at || new Date().toISOString(),
+        };
+
+        const firstIdx = currentTxs.findIndex(
+          (t) => t.id === fromTxId || t.id === toTxId
+        );
+        const withoutPair = currentTxs.filter(
+          (t) => t.id !== fromTxId && t.id !== toTxId
+        );
+        const insertAt = firstIdx >= 0 ? Math.min(firstIdx, withoutPair.length) : 0;
+        const updatedTxList = [
+          ...withoutPair.slice(0, insertAt),
+          mergedTx,
+          ...withoutPair.slice(insertAt),
+        ];
+
+        const updatedAccounts = calculateBalances(currentAccounts, updatedTxList);
+        set({
+          transactions: updatedTxList,
+          accounts: updatedAccounts,
+        });
+        return mergedTx;
+      },
+
+      convertSingleTransactionToTransfer: (
+        txId,
+        counterpartAccountId,
+        updateCounterpartBalance,
+        customNotes
+      ) => {
+        const currentTxs = get().transactions;
+        const currentAccounts = get().accounts;
+        const target = currentTxs.find((t) => t.id === txId);
+
+        if (
+          !target ||
+          !counterpartAccountId ||
+          counterpartAccountId === target.account_id ||
+          (target.transaction_type !== 'expense' &&
+            target.transaction_type !== 'income')
+        ) {
+          return null;
+        }
+
+        const isExpense = target.transaction_type === 'expense';
+        const fromId = isExpense ? target.account_id : counterpartAccountId;
+        const toId = isExpense ? counterpartAccountId : target.account_id;
+
+        const fromAcc = currentAccounts.find((a) => a.id === fromId);
+        const toAcc = currentAccounts.find((a) => a.id === toId);
+
+        const convertedTx: Transaction = {
+          ...target,
+          transaction_type: 'transfer',
+          account_id: fromId,
+          to_account_id: toId,
+          category_id: undefined,
+          skip_from_balance: !isExpense && !updateCounterpartBalance ? true : undefined,
+          skip_to_balance: isExpense && !updateCounterpartBalance ? true : undefined,
+          notes:
+            customNotes?.trim() ||
+            target.notes?.trim() ||
+            `Self Transfer • ${fromAcc?.name || 'Wallet'} → ${toAcc?.name || 'Wallet'}`,
+        };
+
+        const updatedTxList = currentTxs.map((t) =>
+          t.id === txId ? convertedTx : t
+        );
+        const updatedAccounts = calculateBalances(currentAccounts, updatedTxList);
+
+        set({
+          transactions: updatedTxList,
+          accounts: updatedAccounts,
+        });
+        return convertedTx;
+      },
+
+      cleanSelfTransfersBatch: (actions) => {
+        if (!Array.isArray(actions) || actions.length === 0) return 0;
+
+        const currentAccounts = get().accounts;
+        let workingTxs = [...get().transactions];
+        let cleanedCount = 0;
+
+        for (const action of actions) {
+          if (action.kind === 'pair') {
+            const fromTx = workingTxs.find((t) => t.id === action.fromTxId);
+            const toTx = workingTxs.find((t) => t.id === action.toTxId);
+            if (!fromTx || !toTx || fromTx.id === toTx.id || fromTx.account_id === toTx.account_id) {
+              continue;
+            }
+            const fromAcc = currentAccounts.find((a) => a.id === fromTx.account_id);
+            const toAcc = currentAccounts.find((a) => a.id === toTx.account_id);
+            const mergedTx: Transaction = {
+              id: `tx-tr-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+              account_id: fromTx.account_id,
+              to_account_id: toTx.account_id,
+              category_id: undefined,
+              amount: fromTx.amount,
+              transaction_type: 'transfer',
+              transaction_date: fromTx.transaction_date || toTx.transaction_date,
+              transaction_time: fromTx.transaction_time || toTx.transaction_time,
+              notes:
+                action.customNotes?.trim() ||
+                fromTx.notes?.trim() ||
+                toTx.notes?.trim() ||
+                `Self Transfer • ${fromAcc?.name || 'Wallet'} → ${toAcc?.name || 'Wallet'}`,
+              created_at: fromTx.created_at || new Date().toISOString(),
+            };
+            const firstIdx = workingTxs.findIndex(
+              (t) => t.id === action.fromTxId || t.id === action.toTxId
+            );
+            const remaining = workingTxs.filter(
+              (t) => t.id !== action.fromTxId && t.id !== action.toTxId
+            );
+            const insertAt = firstIdx >= 0 ? Math.min(firstIdx, remaining.length) : 0;
+            workingTxs = [
+              ...remaining.slice(0, insertAt),
+              mergedTx,
+              ...remaining.slice(insertAt),
+            ];
+            cleanedCount++;
+          } else {
+            const target = workingTxs.find((t) => t.id === action.txId);
+            if (
+              !target ||
+              !action.counterpartAccountId ||
+              action.counterpartAccountId === target.account_id ||
+              (target.transaction_type !== 'expense' &&
+                target.transaction_type !== 'income')
+            ) {
+              continue;
+            }
+            const isExpense = target.transaction_type === 'expense';
+            const fromId = isExpense ? target.account_id : action.counterpartAccountId;
+            const toId = isExpense ? action.counterpartAccountId : target.account_id;
+            const fromAcc = currentAccounts.find((a) => a.id === fromId);
+            const toAcc = currentAccounts.find((a) => a.id === toId);
+            const convertedTx: Transaction = {
+              ...target,
+              transaction_type: 'transfer',
+              account_id: fromId,
+              to_account_id: toId,
+              category_id: undefined,
+              skip_from_balance:
+                !isExpense && !action.updateCounterpartBalance ? true : undefined,
+              skip_to_balance:
+                isExpense && !action.updateCounterpartBalance ? true : undefined,
+              notes:
+                action.customNotes?.trim() ||
+                target.notes?.trim() ||
+                `Self Transfer • ${fromAcc?.name || 'Wallet'} → ${toAcc?.name || 'Wallet'}`,
+            };
+            workingTxs = workingTxs.map((t) => (t.id === action.txId ? convertedTx : t));
+            cleanedCount++;
+          }
+        }
+
+        if (cleanedCount > 0) {
+          const updatedAccounts = calculateBalances(currentAccounts, workingTxs);
+          set({
+            transactions: workingTxs,
+            accounts: updatedAccounts,
+          });
+        }
+        return cleanedCount;
       },
 
       settleDebt: (txId, settlementAccountId, partialAmountCents) => {
@@ -964,6 +1200,17 @@ export const useStore = create<TrackerStore>()(
       },
       onRehydrateStorage: () => (state) => {
         if (state) {
+          // Ensure self_transfer_identifiers is seeded for existing users
+          if (
+            state.settings &&
+            !Array.isArray(state.settings.self_transfer_identifiers)
+          ) {
+            state.settings = {
+              ...state.settings,
+              self_transfer_identifiers: DEFAULT_SELF_TRANSFER_KEYWORDS,
+            };
+          }
+
           // If onboarding flag not yet recorded, detect if this is an existing user
           if (
             state.hasCompletedOnboarding === undefined &&

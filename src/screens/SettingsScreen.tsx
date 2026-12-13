@@ -2,6 +2,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
+  TextInput,
   Image,
   ScrollView,
   TouchableOpacity,
@@ -17,7 +18,11 @@ import { showAlert } from '../store/useAlertStore';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppTheme } from '../theme/useTheme';
 import { ACCENT_PALETTES } from '../theme/colors';
-import { useStore, DEFAULT_ALLOWED_PACKAGES } from '../store/useStore';
+import {
+  useStore,
+  DEFAULT_ALLOWED_PACKAGES,
+  DEFAULT_SELF_TRANSFER_KEYWORDS,
+} from '../store/useStore';
 import { ThemeMode, AccentColor, AutoLockInterval } from '../types';
 import { BottomTabProps } from '../navigation/types';
 import { triggerHaptic } from '../utils/haptics';
@@ -60,12 +65,14 @@ import {
   BatteryCharging,
   Info,
   X,
+  ArrowLeftRight,
 } from 'lucide-react-native';
 import { AddCategoryModal } from '../components/domain/AddCategoryModal';
 import { syncWidgetsFromStore } from '../widgets/widgetSync';
 import {
   PaymentDetectorNative,
   syncPaymentDetectorConfig,
+  drainPaymentQueue,
 } from '../services/paymentDetectorService';
 
 const WHITELIST_APPS = [
@@ -135,6 +142,27 @@ const SIMULATOR_PRESETS: {
     text: 'Spent ₹550 at Uber with Slice Card',
     rawTitle: 'Slice Card',
     pkg: 'org.onebanc.slice',
+  },
+  {
+    title: 'Slice Bank (Self Debit Leg)',
+    merchant: 'Self Transfer Leg 1 (₹500)',
+    text: 'Dear Customer, Rs.500.00 debited from Slice Bank on 13-Dec-26. Ref UTR 555666777888',
+    rawTitle: 'Slice Bank Alert',
+    pkg: 'org.onebanc.slice',
+  },
+  {
+    title: 'Fedral Bank (Self Credit Leg)',
+    merchant: 'Self Transfer Leg 2 (₹500)',
+    text: 'Your Fedral Bank A/c is credited by Rs.500.00 via IMPS. Ref UTR 555666777888',
+    rawTitle: 'Fedral Bank SMS',
+    pkg: 'com.google.android.apps.messaging',
+  },
+  {
+    title: 'HDFC ATM (Cash Withdrawal)',
+    merchant: 'ATM Cash Withdrawal (₹2,000)',
+    text: 'Rs.2,000.00 withdrawn at ATM XX4321 from HDFC Bank A/c',
+    rawTitle: 'HDFC Bank SMS',
+    pkg: 'com.google.android.apps.messaging',
   },
 ];
 
@@ -458,9 +486,17 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
       let csv = 'ID,Date,Time,Type,Amount_Cents,Account,Category,Notes\n';
       for (const t of transactions) {
         const acc = accounts.find((a) => a.id === t.account_id)?.name || '';
-        const cat = categories.find((c) => c.id === t.category_id)?.name || '';
+        const toAcc = t.to_account_id
+          ? accounts.find((a) => a.id === t.to_account_id)?.name || ''
+          : '';
+        const accountLabel =
+          t.transaction_type === 'transfer' && toAcc ? `${acc} -> ${toAcc}` : acc;
+        const cat =
+          t.transaction_type === 'transfer'
+            ? 'Self Transfer'
+            : categories.find((c) => c.id === t.category_id)?.name || '';
         csv += `"${t.id}","${t.transaction_date}","${t.transaction_time || ''}","${t.transaction_type
-          }",${t.amount},"${acc}","${cat}","${t.notes || ''}"\n`;
+          }",${t.amount},"${accountLabel}","${cat}","${t.notes || ''}"\n`;
       }
 
       await Share.share({
@@ -564,6 +600,45 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
   const [hasNotificationAccess, setHasNotificationAccess] = useState(false);
   const [isSideloadGuideExpanded, setIsSideloadGuideExpanded] = useState(false);
   const [isSimulatorModalOpen, setIsSimulatorModalOpen] = useState(false);
+  const [newSelfIdentifier, setNewSelfIdentifier] = useState('');
+
+  const selfIdentifiers =
+    settings.self_transfer_identifiers ?? DEFAULT_SELF_TRANSFER_KEYWORDS;
+
+  const userAccountsForRules = accounts.filter(
+    (a) =>
+      a &&
+      a.name?.toLowerCase() !== 'consolidated' &&
+      a.name?.toLowerCase() !== 'all' &&
+      a.id !== 'consolidated' &&
+      a.id !== 'all'
+  );
+
+  const handleAddSelfIdentifier = useCallback(() => {
+    const cleaned = newSelfIdentifier.trim();
+    if (!cleaned) return;
+    const current = settings.self_transfer_identifiers ?? DEFAULT_SELF_TRANSFER_KEYWORDS;
+    const exists = current.some((k) => k.toLowerCase() === cleaned.toLowerCase());
+    if (exists) {
+      setNewSelfIdentifier('');
+      return;
+    }
+    triggerHaptic('success');
+    updateSettings({ self_transfer_identifiers: [...current, cleaned] });
+    setNewSelfIdentifier('');
+    drainPaymentQueue().catch(() => {});
+  }, [newSelfIdentifier, settings.self_transfer_identifiers, updateSettings]);
+
+  const handleRemoveSelfIdentifier = useCallback(
+    (keyword: string) => {
+      triggerHaptic('light');
+      const current = settings.self_transfer_identifiers ?? DEFAULT_SELF_TRANSFER_KEYWORDS;
+      const updated = current.filter((k) => k.toLowerCase() !== keyword.toLowerCase());
+      updateSettings({ self_transfer_identifiers: updated });
+      drainPaymentQueue().catch(() => {});
+    },
+    [settings.self_transfer_identifiers, updateSettings]
+  );
 
   const checkAccessPermission = useCallback(async () => {
     if (Platform.OS === 'android') {
@@ -706,6 +781,7 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
 
       <ScrollView
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 120 }]}
       >
         {/* Help & Support Banner */}
@@ -1579,6 +1655,152 @@ export const SettingsScreen: React.FC<BottomTabProps<'SettingsTab'>> = ({ naviga
 
               <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
+              {/* Self-Transfer Rules Card */}
+              <View style={{ paddingVertical: 6 }}>
+                <View style={styles.selfRulesHeaderRow}>
+                  <View style={styles.selfRulesTitleWrap}>
+                    <ArrowLeftRight size={17} color={isDark ? '#38BDF8' : '#0284C7'} />
+                    <Text style={[styles.whitelistTitle, { color: colors.text, marginBottom: 0 }]}>
+                      Self-Transfer Rules
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.selfPairBadge,
+                      {
+                        backgroundColor: 'rgba(14, 165, 233, 0.14)',
+                        borderColor: 'rgba(14, 165, 233, 0.35)',
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.selfPairBadgeText, { color: isDark ? '#38BDF8' : '#0284C7' }]}>
+                      Auto-Pairs in 3m
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={[styles.whitelistSubtitle, { color: colors.textMuted, marginTop: 4 }]}>
+                  Payments matching your own names, UPI IDs, wallets, or ATM withdrawals auto-classify as ↔ Transfers.
+                </Text>
+
+                {/* Auto-Inferred Wallet Names */}
+                {userAccountsForRules.length > 0 && (
+                  <View style={styles.selfSubGroup}>
+                    <Text style={[styles.selfSubLabel, { color: colors.textSubtle }]}>
+                      LINKED WALLETS (AUTO-MATCHED)
+                    </Text>
+                    <View style={styles.chipsWrap}>
+                      {userAccountsForRules.map((acc) => (
+                        <View
+                          key={acc.id}
+                          style={[
+                            styles.autoWalletChip,
+                            {
+                              backgroundColor: colors.surfaceSubtle,
+                              borderColor: colors.border,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.autoWalletChipText, { color: colors.textMuted }]}>
+                            {acc.name}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                )}
+
+                {/* User Custom Names / UPI VPAs / Keywords */}
+                <View style={styles.selfSubGroup}>
+                  <Text style={[styles.selfSubLabel, { color: colors.textSubtle }]}>
+                    OWN NAMES, UPI IDs & KEYWORDS
+                  </Text>
+                  <View style={styles.chipsWrap}>
+                    {selfIdentifiers.map((kw) => (
+                      <View
+                        key={kw}
+                        style={[
+                          styles.selfRuleChip,
+                          {
+                            backgroundColor: 'rgba(14, 165, 233, 0.12)',
+                            borderColor: 'rgba(14, 165, 233, 0.35)',
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.selfRuleChipText,
+                            { color: isDark ? '#38BDF8' : '#0284C7' },
+                          ]}
+                        >
+                          {kw}
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => handleRemoveSelfIdentifier(kw)}
+                          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                          accessibilityLabel={`Remove ${kw}`}
+                        >
+                          <X size={12} color={isDark ? '#38BDF8' : '#0284C7'} />
+                        </TouchableOpacity>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+
+                {/* Add New Name / UPI VPA Input */}
+                <View style={styles.selfAddInputRow}>
+                  <TextInput
+                    value={newSelfIdentifier}
+                    onChangeText={setNewSelfIdentifier}
+                    onSubmitEditing={handleAddSelfIdentifier}
+                    placeholder="Add name or UPI ID (e.g. rahul, rahulpr@okaxis)"
+                    placeholderTextColor={colors.textMuted + '80'}
+                    returnKeyType="done"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.selfRuleInput,
+                      {
+                        backgroundColor: colors.surfaceSubtle,
+                        borderColor: colors.border,
+                        color: colors.text,
+                      },
+                    ]}
+                  />
+                  <TouchableOpacity
+                    activeOpacity={0.75}
+                    onPress={handleAddSelfIdentifier}
+                    style={[
+                      styles.selfAddBtn,
+                      {
+                        backgroundColor: newSelfIdentifier.trim()
+                          ? isDark
+                            ? '#0284C7'
+                            : '#0284C7'
+                          : colors.surfaceSubtle,
+                        borderColor: newSelfIdentifier.trim() ? '#0284C7' : colors.border,
+                      },
+                    ]}
+                  >
+                    <Plus
+                      size={15}
+                      color={newSelfIdentifier.trim() ? '#FFFFFF' : colors.textMuted}
+                      strokeWidth={2.5}
+                    />
+                    <Text
+                      style={[
+                        styles.selfAddBtnText,
+                        { color: newSelfIdentifier.trim() ? '#FFFFFF' : colors.textMuted },
+                      ]}
+                    >
+                      Add
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
               {/* Test Simulator Trigger Button */}
               <TouchableOpacity
                 activeOpacity={0.7}
@@ -2314,5 +2536,93 @@ const styles = StyleSheet.create({
   presetBody: {
     fontSize: 11,
     lineHeight: 15,
+  },
+  selfRulesHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  selfRulesTitleWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  selfPairBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  selfPairBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  selfSubGroup: {
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  selfSubLabel: {
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+    marginBottom: 6,
+  },
+  chipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  autoWalletChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  autoWalletChipText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  selfRuleChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  selfRuleChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  selfAddInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  selfRuleInput: {
+    flex: 1,
+    height: 40,
+    borderRadius: 11,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  selfAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    height: 40,
+    paddingHorizontal: 12,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  selfAddBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

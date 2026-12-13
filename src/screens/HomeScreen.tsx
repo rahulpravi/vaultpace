@@ -476,6 +476,7 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
               transaction={tx}
               category={categoryMap.get(tx.category_id || '')}
               account={accountMap.get(tx.account_id)}
+              toAccount={tx.to_account_id ? accountMap.get(tx.to_account_id) : undefined}
               showActions={false}
               isPrivacyMode={false}
             />
@@ -506,7 +507,10 @@ export const HomeScreen: React.FC<BottomTabProps<'HomeTab'>> = ({ navigation }) 
         initialAmount={pendingEditPayment?.amount}
         initialNotes={pendingEditPayment?.merchant}
         initialBankHint={pendingEditPayment?.bankHint}
+        initialFromWalletId={pendingEditPayment?.suggestedWalletId}
+        initialToWalletId={pendingEditPayment?.suggestedToWalletId}
         pendingId={pendingEditPayment?.id}
+        pendingPairedIds={pendingEditPayment?.pairedIds}
         onClose={() => {
           handleCloseAddModal();
           setPendingEditPayment(null);

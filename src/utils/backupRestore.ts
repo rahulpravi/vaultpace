@@ -81,6 +81,7 @@ export async function exportBackup(data: BackupData): Promise<{ filePath: string
       first_day_of_week: data.settings.first_day_of_week,
       notifications_enabled: data.settings.notifications_enabled,
       haptics_enabled: data.settings.haptics_enabled,
+      self_transfer_identifiers: data.settings.self_transfer_identifiers,
     },
   };
 

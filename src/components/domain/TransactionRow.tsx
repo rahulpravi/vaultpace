@@ -19,6 +19,7 @@ interface TransactionRowProps {
   transaction: Transaction;
   category?: Category;
   account?: Account;
+  toAccount?: Account;
   onDelete?: (id: string) => void;
   onPress?: (transaction: Transaction) => void;
   showActions?: boolean;
@@ -29,17 +30,19 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
   transaction,
   category,
   account,
+  toAccount,
   onDelete,
   onPress,
   showActions = true,
   isPrivacyMode = false,
 }) => {
-  const { colors } = useAppTheme();
+  const { colors, isDark } = useAppTheme();
 
   const isIncome = transaction.transaction_type === 'income';
   const isTransfer = transaction.transaction_type === 'transfer';
   const isBorrow = transaction.transaction_type === 'borrow';
   const isLend = transaction.transaction_type === 'lend';
+  const transferColor = isDark ? '#38BDF8' : '#0284C7';
 
   const getCategoryIcon = (iconName?: string) => {
     if (isBorrow || isLend) return Coins;
@@ -49,7 +52,7 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
 
   const IconComponent = getCategoryIcon(category?.icon);
   const iconBgColor = isTransfer
-    ? colors.accent
+    ? transferColor
     : isBorrow
     ? '#D97706'
     : isLend
@@ -69,7 +72,7 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
     ? transaction.contact_name
       ? `Lent to ${transaction.contact_name}`
       : transaction.notes || 'Lent Money'
-    : transaction.notes || category?.name || (isTransfer ? 'Account Transfer' : 'Expense');
+    : transaction.notes || category?.name || (isTransfer ? 'Self Transfer' : 'Expense');
 
   const amountColor = isBorrow
     ? '#D97706'
@@ -83,13 +86,17 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
 
   const amountPrefix = isIncome || isBorrow ? '+' : isTransfer ? '' : '-';
 
-  const badgeColor = isBorrow
+  const badgeColor = isTransfer
+    ? transferColor
+    : isBorrow
     ? '#D97706'
     : isLend
     ? '#059669'
     : category?.color || colors.accent;
 
-  const badgePrefix = isBorrow
+  const badgePrefix = isTransfer
+    ? ''
+    : isBorrow
     ? transaction.is_settled
       ? 'Settled Borrow • '
       : 'You Owe • '
@@ -102,7 +109,9 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
     : '';
 
   const recurringPrefix = transaction.is_recurring ? '↻ Recurring • ' : '';
-  const metaString = `${account?.name || 'Wallet'} • ${transaction.transaction_date}`;
+  const metaString = isTransfer
+    ? `${account?.name || 'Wallet'} → ${toAccount?.name || 'Wallet'} • ${transaction.transaction_date}`
+    : `${account?.name || 'Wallet'} • ${transaction.transaction_date}`;
 
   const handleRowPress = () => {
     if (onPress) {
@@ -127,14 +136,26 @@ export const TransactionRow: React.FC<TransactionRowProps> = React.memo(({
         </View>
 
         <View style={styles.info}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <Text
-              style={[styles.title, { color: colors.text, flex: 1 }]}
+              style={[styles.title, { color: colors.text, flexShrink: 1 }]}
               numberOfLines={1}
               ellipsizeMode="tail"
             >
               {titleText}
             </Text>
+            {isTransfer && (
+              <View
+                style={[
+                  styles.transferPill,
+                  { backgroundColor: transferColor + '20', borderColor: transferColor + '45' },
+                ]}
+              >
+                <Text style={[styles.transferPillText, { color: transferColor }]}>
+                  ↔ Transfer
+                </Text>
+              </View>
+            )}
             {transaction.is_recurring && (
               <View style={[styles.recurringPill, { backgroundColor: colors.accentLight }]}>
                 <Repeat size={10} color={colors.accent} strokeWidth={2.5} />
@@ -274,5 +295,19 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700',
     letterSpacing: 0.3,
+  },
+  transferPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  transferPillText: {
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.2,
   },
 });

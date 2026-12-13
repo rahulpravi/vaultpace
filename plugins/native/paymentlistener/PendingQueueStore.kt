@@ -76,12 +76,14 @@ class PendingQueueStore(context: Context) {
         val items = loadItemsInternal()
 
         // 60-Second Duplicate Blocker:
-        // Match if (same UTR non-empty) OR (same type AND Math.abs(amount - existing.amount) < 0.01 within 60s)
+        // Match only SAME direction (type):
+        // - e.g. GPay Expense + Bank SMS Expense sharing UTR/amount -> drop duplicate.
+        // - Bank A Expense + Bank B Income sharing UTR/amount -> keep BOTH so JS pairs them into a Self-Transfer!
         for (existing in items) {
             val timeDiff = Math.abs(now - existing.timestamp)
-            if (timeDiff <= LOOKBACK_WINDOW_MS) {
+            if (timeDiff <= LOOKBACK_WINDOW_MS && existing.type == type) {
                 val utrMatch = utr.isNotBlank() && existing.utr.isNotBlank() && utr == existing.utr
-                val amountMatch = existing.type == type && Math.abs(existing.amount - amount) < 0.01 && timeDiff <= DUPLICATE_WINDOW_MS
+                val amountMatch = Math.abs(existing.amount - amount) < 0.01 && timeDiff <= DUPLICATE_WINDOW_MS
 
                 if (utrMatch || amountMatch) {
                     // Enrich existing if merchant or bankHint was generic/missing

@@ -138,6 +138,7 @@ object PaymentParser {
         "kotak" to "Kotak",
         "slice" to "Slice",
         "federal" to "Federal",
+        "fedral" to "Fedral",
         "canara" to "Canara",
         "pnb" to "PNB",
         "bob" to "BOB",
@@ -270,7 +271,13 @@ object PaymentParser {
         // Step 6: Merchant / Counterparty Extraction
         var merchant = extractMerchant(combined, lower, type)
         if (merchant.isBlank()) {
-            merchant = if (type == "income") "Received Payment" else if (bankHint.isNotEmpty()) "$bankHint Payment" else "Payment"
+            if (lower.contains("atm") || lower.contains("cash withdrawal") || lower.contains("cash wdl")) {
+                merchant = "ATM Cash Withdrawal"
+            } else if (Pattern.compile("\\bself\\b", Pattern.CASE_INSENSITIVE).matcher(lower).find()) {
+                merchant = "Self Transfer"
+            } else {
+                merchant = if (type == "income") "Received Payment" else if (bankHint.isNotEmpty()) "$bankHint Payment" else "Payment"
+            }
         }
 
         return ParsedPayment(
@@ -295,10 +302,10 @@ object PaymentParser {
                 }
             }
 
-            // Pattern 2: "paid to X", "sent to X", "transferred to X", "to X"
-            val toPattern = Pattern.compile("(?:paid\\s+to|sent\\s+to|transferred\\s+to|at|to|from|by)\\s+([A-Za-z0-9\\s.&'-]+)", Pattern.CASE_INSENSITIVE)
+            // Pattern 2: "paid to X", "sent to X", "transferred to X", "to X" (skip currency tokens like "by Rs.500")
+            val toPattern = Pattern.compile("(?:paid\\s+to|sent\\s+to|transferred\\s+to|at|to|from|by)\\s+(?!(?:rs\\.?|inr|₹))([A-Za-z0-9\\s.&'-]+)", Pattern.CASE_INSENSITIVE)
             val m2 = toPattern.matcher(text)
-            if (m2.find()) {
+            while (m2.find()) {
                 val candidate = cleanMerchant(m2.group(1))
                 if (isValidMerchant(candidate)) return candidate
             }
@@ -337,7 +344,7 @@ object PaymentParser {
     private fun isValidMerchant(candidate: String): Boolean {
         if (candidate.length < 2) return false
         val lower = candidate.toLowerCase(Locale.ROOT)
-        val generic = listOf("your a/c", "your account", "bank", "account", "vpa", "upi", "user", "payment", "a/c", "card")
+        val generic = listOf("your a/c", "your account", "bank", "account", "vpa", "upi", "user", "payment", "a/c", "card", "rs", "inr")
         return !generic.contains(lower)
     }
 }

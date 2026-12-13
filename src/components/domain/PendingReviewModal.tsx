@@ -6,17 +6,17 @@ import {
   ScrollView,
   TouchableOpacity,
   StyleSheet,
-  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppTheme } from '../../theme/useTheme';
 import { useStore, formatCurrency } from '../../store/useStore';
-import { DetectedPayment, Category, Account } from '../../types';
+import { DetectedPayment } from '../../types';
 import {
   approveDetectedPayment,
   discardDetectedPayment,
   approveAllDetectedPayments,
   clearAllDetectedPayments,
+  findOtherBankWallet,
 } from '../../services/paymentDetectorService';
 import { triggerHaptic } from '../../utils/haptics';
 import {
@@ -31,10 +31,11 @@ import {
   Clock,
   ArrowUpRight,
   ArrowDownLeft,
+  ArrowLeftRight,
   ChevronDown,
-  ShieldCheck,
   Bell,
   ArrowRight,
+  Sparkles,
 } from 'lucide-react-native';
 
 interface PendingReviewModalProps {
@@ -57,15 +58,21 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
   const accounts = useStore((s) => s.accounts);
   const settings = useStore((s) => s.settings);
 
-  // Per-item category and wallet overrides selected in the card
+  const transferColor = isDark ? '#38BDF8' : '#0284C7';
+
+  // Per-item overrides selected directly on the card
+  const [selectedTypes, setSelectedTypes] = useState<
+    Record<string, 'expense' | 'income' | 'transfer'>
+  >({});
   const [selectedCategories, setSelectedCategories] = useState<Record<string, string>>({});
   const [selectedWallets, setSelectedWallets] = useState<Record<string, string>>({});
+  const [selectedToWallets, setSelectedToWallets] = useState<Record<string, string>>({});
 
   // Active Picker Bottom Sheet inside the modal
   const [activePicker, setActivePicker] = useState<{
     itemId: string;
-    type: 'wallet' | 'category';
-    paymentType: 'expense' | 'income';
+    type: 'wallet' | 'fromWallet' | 'toWallet' | 'category';
+    paymentType: 'expense' | 'income' | 'transfer';
   } | null>(null);
 
   const userAccounts = useMemo(
@@ -81,8 +88,9 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
     [accounts]
   );
 
-  const getSourceBadge = (pkg: string, bankHint: string) => {
-    const lowerPkg = pkg.toLowerCase();
+  const getSourceBadge = (payment: DetectedPayment) => {
+    if (payment.isAutoPaired) return 'Paired Transfer';
+    const lowerPkg = (payment.sourcePackage || '').toLowerCase();
     if (lowerPkg.includes('paisa') || lowerPkg.includes('gpay')) return 'Google Pay';
     if (lowerPkg.includes('phonepe')) return 'PhonePe';
     if (lowerPkg.includes('paytm')) return 'Paytm';
@@ -90,10 +98,14 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
     if (lowerPkg.includes('cred')) return 'CRED';
     if (lowerPkg.includes('slice')) return 'Slice';
     if (lowerPkg.includes('amazon')) return 'Amazon Pay';
-    if (lowerPkg.includes('message') || lowerPkg.includes('mms') || lowerPkg.includes('sms')) {
-      return bankHint ? `${bankHint} SMS` : 'Bank SMS';
+    if (
+      lowerPkg.includes('message') ||
+      lowerPkg.includes('mms') ||
+      lowerPkg.includes('sms')
+    ) {
+      return payment.bankHint ? `${payment.bankHint} SMS` : 'Bank SMS';
     }
-    return bankHint || 'UPI Alert';
+    return payment.bankHint || 'UPI Alert';
   };
 
   const formatRelativeTime = (timestamp: number) => {
@@ -106,21 +118,94 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
     return `${Math.floor(elapsedHrs / 24)}d ago`;
   };
 
-  const handleApprove = async (item: DetectedPayment) => {
-    triggerHaptic('success');
-    const catId = selectedCategories[item.id] || item.suggestedCategoryId;
-    const walletId = selectedWallets[item.id] || item.suggestedWalletId;
-    await approveDetectedPayment(item, catId, walletId);
+  const resolveCardFields = (item: DetectedPayment) => {
+    const currentType = selectedTypes[item.id] || item.type;
+    const baseWallet = selectedWallets[item.id] || item.suggestedWalletId || userAccounts[0]?.id || '';
+    let fromWalletId = baseWallet;
+    let toWalletId = selectedToWallets[item.id] || item.suggestedToWalletId || '';
+
+    if (currentType === 'transfer') {
+      if (!toWalletId || toWalletId === fromWalletId) {
+        toWalletId = findOtherBankWallet(userAccounts, fromWalletId)?.id || '';
+      }
+    }
+
+    const catType = currentType === 'income' ? 'income' : 'expense';
+    const chosenCatId = selectedCategories[item.id] || item.suggestedCategoryId;
+    const matchedCatForType =
+      categories.find((c) => c.id === chosenCatId && c.category_type === catType) ||
+      categories.find((c) => c.category_type === catType && c.name.toLowerCase() === 'other') ||
+      categories.find((c) => c.category_type === catType);
+
+    return {
+      currentType,
+      fromWalletId,
+      toWalletId,
+      catId: matchedCatForType?.id || chosenCatId || '',
+      matchedCategory: matchedCatForType,
+      matchedWallet: userAccounts.find((a) => a.id === fromWalletId) || userAccounts[0],
+      matchedToWallet: userAccounts.find((a) => a.id === toWalletId),
+    };
   };
 
-  const handleDiscard = async (id: string) => {
+  const handleToggleType = (item: DetectedPayment) => {
+    triggerHaptic('selection');
+    const current = selectedTypes[item.id] || item.type;
+    const next: 'expense' | 'income' | 'transfer' =
+      current === 'expense' ? 'income' : current === 'income' ? 'transfer' : 'expense';
+
+    setSelectedTypes((prev) => ({ ...prev, [item.id]: next }));
+
+    if (next === 'transfer' && userAccounts.length >= 2) {
+      const hasCustomTo = Boolean(selectedToWallets[item.id] || item.suggestedToWalletId);
+      if (!hasCustomTo && item.type === 'income') {
+        const destId = selectedWallets[item.id] || item.suggestedWalletId || userAccounts[0].id;
+        const srcId = findOtherBankWallet(userAccounts, destId)?.id || userAccounts[0].id;
+        setSelectedToWallets((prev) => ({ ...prev, [item.id]: destId }));
+        setSelectedWallets((prev) => ({ ...prev, [item.id]: srcId }));
+      } else {
+        const srcId = selectedWallets[item.id] || item.suggestedWalletId || userAccounts[0].id;
+        const curTo = selectedToWallets[item.id] || item.suggestedToWalletId;
+        if (!curTo || curTo === srcId) {
+          const destId = findOtherBankWallet(userAccounts, srcId)?.id;
+          if (destId) {
+            setSelectedToWallets((prev) => ({ ...prev, [item.id]: destId }));
+          }
+        }
+      }
+    }
+  };
+
+  const handleApprove = async (item: DetectedPayment) => {
+    triggerHaptic('success');
+    const resolved = resolveCardFields(item);
+    await approveDetectedPayment(
+      item,
+      resolved.catId,
+      resolved.fromWalletId,
+      resolved.currentType,
+      resolved.toWalletId
+    );
+  };
+
+  const handleDiscard = async (item: DetectedPayment) => {
     triggerHaptic('light');
-    await discardDetectedPayment(id);
+    await discardDetectedPayment(item);
   };
 
   const handleApproveAll = async () => {
     triggerHaptic('success');
-    await approveAllDetectedPayments(pendingPayments);
+    const resolvedItems = pendingPayments.map((payment) => {
+      const resolved = resolveCardFields(payment);
+      return {
+        payment,
+        typeOverride: resolved.currentType,
+        categoryIdOverride: resolved.catId,
+        walletIdOverride: resolved.fromWalletId,
+        toWalletIdOverride: resolved.toWalletId,
+      };
+    });
+    await approveAllDetectedPayments(resolvedItems);
     onClose();
   };
 
@@ -289,17 +374,49 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
               </View>
             ) : (
               pendingPayments.map((payment) => {
-                const currentCatId = selectedCategories[payment.id] || payment.suggestedCategoryId;
-                const currentWalletId = selectedWallets[payment.id] || payment.suggestedWalletId;
+                const {
+                  currentType,
+                  matchedCategory,
+                  matchedWallet,
+                  matchedToWallet,
+                  fromWalletId,
+                  toWalletId,
+                  catId,
+                } = resolveCardFields(payment);
 
-                const matchedCategory = categories.find((c) => c.id === currentCatId);
-                const matchedWallet = userAccounts.find((a) => a.id === currentWalletId) || userAccounts[0];
+                const isIncome = currentType === 'income';
+                const isTransfer = currentType === 'transfer';
 
-                const isIncome = payment.type === 'income';
-                const formattedAmount = `${isIncome ? '+' : '-'}${formatCurrency(
-                  Math.round(payment.amount * 100),
-                  settings.default_currency
-                )}`;
+                const formattedAmount = isTransfer
+                  ? formatCurrency(
+                      Math.round(payment.amount * 100),
+                      settings.default_currency
+                    )
+                  : `${isIncome ? '+' : '-'}${formatCurrency(
+                      Math.round(payment.amount * 100),
+                      settings.default_currency
+                    )}`;
+
+                const modeColor = isTransfer
+                  ? transferColor
+                  : isIncome
+                  ? '#10B981'
+                  : '#EF4444';
+                const modeBg = isTransfer
+                  ? 'rgba(14, 165, 233, 0.14)'
+                  : isIncome
+                  ? 'rgba(16, 185, 129, 0.14)'
+                  : 'rgba(239, 68, 68, 0.14)';
+                const modeLabel = isTransfer
+                  ? '↔ Transfer'
+                  : isIncome
+                  ? 'Income'
+                  : 'Expense';
+                const ModeIcon = isTransfer
+                  ? ArrowLeftRight
+                  : isIncome
+                  ? ArrowUpRight
+                  : ArrowDownLeft;
 
                 return (
                   <View
@@ -308,17 +425,48 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                       styles.card,
                       {
                         backgroundColor: colors.surface,
-                        borderColor: colors.border,
+                        borderColor: isTransfer ? transferColor + '45' : colors.border,
                       },
                     ]}
                   >
-                    {/* Top Row: App Source + Time */}
+                    {/* Top Row: App Source + Quick Type Toggle Badge + Time */}
                     <View style={styles.cardHeader}>
-                      <View style={styles.badgeWrap}>
-                        <Smartphone size={11} color={colors.accent} />
-                        <Text style={[styles.badgeText, { color: colors.accent }]}>
-                          {getSourceBadge(payment.sourcePackage, payment.bankHint)}
-                        </Text>
+                      <View style={styles.badgeGroup}>
+                        <View style={styles.badgeWrap}>
+                          {payment.isAutoPaired ? (
+                            <Sparkles size={11} color={transferColor} />
+                          ) : (
+                            <Smartphone size={11} color={colors.accent} />
+                          )}
+                          <Text
+                            style={[
+                              styles.badgeText,
+                              { color: payment.isAutoPaired ? transferColor : colors.accent },
+                            ]}
+                          >
+                            {getSourceBadge(payment)}
+                          </Text>
+                        </View>
+
+                        {/* Interactive Type Toggle Badge: Tap to switch Expense / Income / ↔ Transfer */}
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => handleToggleType(payment)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Transaction mode ${modeLabel}, tap to switch`}
+                          style={[
+                            styles.typeToggleBadge,
+                            {
+                              backgroundColor: modeBg,
+                              borderColor: modeColor + '50',
+                            },
+                          ]}
+                        >
+                          <ModeIcon size={11} color={modeColor} strokeWidth={2.5} />
+                          <Text style={[styles.typeToggleText, { color: modeColor }]}>
+                            {modeLabel}
+                          </Text>
+                        </TouchableOpacity>
                       </View>
 
                       <View style={styles.timeWrap}>
@@ -338,9 +486,13 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                         >
                           {payment.merchant}
                         </Text>
-                        {Boolean(payment.utr) && (
-                          <Text style={[styles.utrText, { color: colors.textSubtle }]}>
-                            Ref: {payment.utr}
+                        {Boolean(payment.utr || payment.selfTransferReason) && (
+                          <Text style={[styles.utrText, { color: colors.textSubtle }]} numberOfLines={1}>
+                            {payment.selfTransferReason
+                              ? payment.utr
+                                ? `${payment.selfTransferReason} • Ref ${payment.utr}`
+                                : payment.selfTransferReason
+                              : `Ref: ${payment.utr}`}
                           </Text>
                         )}
                       </View>
@@ -348,67 +500,137 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                       <Text
                         style={[
                           styles.amountText,
-                          { color: isIncome ? '#10B981' : '#EF4444' },
+                          {
+                            color: isTransfer
+                              ? colors.text
+                              : isIncome
+                              ? '#10B981'
+                              : '#EF4444',
+                          },
                         ]}
                       >
                         {formattedAmount}
                       </Text>
                     </View>
 
-                    {/* Quick Category & Wallet Pill Selectors */}
-                    <View style={styles.pillRow}>
-                      {/* Wallet Selector Pill */}
-                      <TouchableOpacity
-                        activeOpacity={0.7}
-                        onPress={() => {
-                          triggerHaptic('selection');
-                          setActivePicker({
-                            itemId: payment.id,
-                            type: 'wallet',
-                            paymentType: payment.type,
-                          });
-                        }}
-                        style={[
-                          styles.selectorPill,
-                          { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                        ]}
-                      >
-                        <Wallet size={12} color={colors.textMuted} />
-                        <Text
-                          style={[styles.selectorPillText, { color: colors.text }]}
-                          numberOfLines={1}
+                    {/* Selectors Row: From Wallet -> To Wallet (Transfer) OR Wallet + Category (Expense/Income) */}
+                    {isTransfer ? (
+                      <View style={styles.pillRow}>
+                        {/* From Wallet Selector Pill */}
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => {
+                            triggerHaptic('selection');
+                            setActivePicker({
+                              itemId: payment.id,
+                              type: 'fromWallet',
+                              paymentType: 'transfer',
+                            });
+                          }}
+                          style={[
+                            styles.selectorPill,
+                            {
+                              backgroundColor: colors.surfaceSubtle,
+                              borderColor: transferColor + '40',
+                            },
+                          ]}
                         >
-                          {matchedWallet?.name || 'Wallet'}
-                        </Text>
-                        <ChevronDown size={12} color={colors.textMuted} />
-                      </TouchableOpacity>
+                          <Wallet size={12} color={transferColor} />
+                          <Text
+                            style={[styles.selectorPillText, { color: colors.text }]}
+                            numberOfLines={1}
+                          >
+                            {matchedWallet?.name || 'From Wallet'}
+                          </Text>
+                          <ChevronDown size={12} color={colors.textMuted} />
+                        </TouchableOpacity>
 
-                      {/* Category Selector Pill */}
-                      <TouchableOpacity
-                        activeOpacity={0.7}
-                        onPress={() => {
-                          triggerHaptic('selection');
-                          setActivePicker({
-                            itemId: payment.id,
-                            type: 'category',
-                            paymentType: payment.type,
-                          });
-                        }}
-                        style={[
-                          styles.selectorPill,
-                          { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                        ]}
-                      >
-                        <Tag size={12} color={colors.textMuted} />
-                        <Text
-                          style={[styles.selectorPillText, { color: colors.text }]}
-                          numberOfLines={1}
+                        <ArrowRight size={14} color={transferColor} strokeWidth={2.5} />
+
+                        {/* To Wallet Selector Pill */}
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => {
+                            triggerHaptic('selection');
+                            setActivePicker({
+                              itemId: payment.id,
+                              type: 'toWallet',
+                              paymentType: 'transfer',
+                            });
+                          }}
+                          style={[
+                            styles.selectorPill,
+                            {
+                              backgroundColor: colors.surfaceSubtle,
+                              borderColor: transferColor + '40',
+                            },
+                          ]}
                         >
-                          {matchedCategory?.name || 'Category'}
-                        </Text>
-                        <ChevronDown size={12} color={colors.textMuted} />
-                      </TouchableOpacity>
-                    </View>
+                          <Wallet size={12} color={transferColor} />
+                          <Text
+                            style={[styles.selectorPillText, { color: colors.text }]}
+                            numberOfLines={1}
+                          >
+                            {matchedToWallet?.name || 'To Wallet'}
+                          </Text>
+                          <ChevronDown size={12} color={colors.textMuted} />
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <View style={styles.pillRow}>
+                        {/* Wallet Selector Pill */}
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => {
+                            triggerHaptic('selection');
+                            setActivePicker({
+                              itemId: payment.id,
+                              type: 'wallet',
+                              paymentType: currentType,
+                            });
+                          }}
+                          style={[
+                            styles.selectorPill,
+                            { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                          ]}
+                        >
+                          <Wallet size={12} color={colors.textMuted} />
+                          <Text
+                            style={[styles.selectorPillText, { color: colors.text }]}
+                            numberOfLines={1}
+                          >
+                            {matchedWallet?.name || 'Wallet'}
+                          </Text>
+                          <ChevronDown size={12} color={colors.textMuted} />
+                        </TouchableOpacity>
+
+                        {/* Category Selector Pill */}
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => {
+                            triggerHaptic('selection');
+                            setActivePicker({
+                              itemId: payment.id,
+                              type: 'category',
+                              paymentType: currentType,
+                            });
+                          }}
+                          style={[
+                            styles.selectorPill,
+                            { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                          ]}
+                        >
+                          <Tag size={12} color={colors.textMuted} />
+                          <Text
+                            style={[styles.selectorPillText, { color: colors.text }]}
+                            numberOfLines={1}
+                          >
+                            {matchedCategory?.name || 'Category'}
+                          </Text>
+                          <ChevronDown size={12} color={colors.textMuted} />
+                        </TouchableOpacity>
+                      </View>
+                    )}
 
                     {/* 3 Action Buttons */}
                     <View style={[styles.actionsRow, { borderTopColor: colors.border }]}>
@@ -416,7 +638,11 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                       <TouchableOpacity
                         activeOpacity={0.7}
                         onPress={() => handleApprove(payment)}
-                        style={[styles.actionBtn, styles.approveBtn, { backgroundColor: colors.accent }]}
+                        style={[
+                          styles.actionBtn,
+                          styles.approveBtn,
+                          { backgroundColor: isTransfer ? transferColor : colors.accent },
+                        ]}
                       >
                         <Check size={15} color={colors.onAccent} strokeWidth={2.5} />
                         <Text style={[styles.actionBtnText, { color: colors.onAccent }]}>
@@ -429,7 +655,13 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                         activeOpacity={0.7}
                         onPress={() => {
                           triggerHaptic('light');
-                          onOpenEditModal(payment);
+                          onOpenEditModal({
+                            ...payment,
+                            type: currentType,
+                            suggestedWalletId: fromWalletId,
+                            suggestedToWalletId: toWalletId,
+                            suggestedCategoryId: catId,
+                          });
                         }}
                         style={[
                           styles.actionBtn,
@@ -444,7 +676,7 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
                       {/* Discard */}
                       <TouchableOpacity
                         activeOpacity={0.7}
-                        onPress={() => handleDiscard(payment.id)}
+                        onPress={() => handleDiscard(payment)}
                         style={[
                           styles.actionBtn,
                           styles.iconOnlyBtn,
@@ -466,7 +698,13 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
             <View style={[styles.pickerOverlay, { backgroundColor: colors.surface, borderColor: colors.border }]}>
               <View style={styles.pickerHeader}>
                 <Text style={[styles.pickerTitle, { color: colors.text }]}>
-                  {activePicker.type === 'wallet' ? 'Select Wallet' : 'Select Category'}
+                  {activePicker.type === 'fromWallet'
+                    ? 'Select From Wallet'
+                    : activePicker.type === 'toWallet'
+                    ? 'Select To Wallet'
+                    : activePicker.type === 'wallet'
+                    ? 'Select Wallet'
+                    : 'Select Category'}
                 </Text>
                 <TouchableOpacity
                   onPress={() => setActivePicker(null)}
@@ -477,31 +715,109 @@ export const PendingReviewModal: React.FC<PendingReviewModalProps> = ({
               </View>
 
               <ScrollView style={styles.pickerScroll} showsVerticalScrollIndicator={false}>
-                {activePicker.type === 'wallet'
-                  ? userAccounts.map((acc) => (
-                      <TouchableOpacity
-                        key={acc.id}
-                        onPress={() => {
-                          triggerHaptic('selection');
-                          setSelectedWallets((prev) => ({
-                            ...prev,
-                            [activePicker.itemId]: acc.id,
-                          }));
-                          setActivePicker(null);
-                        }}
-                        style={[
-                          styles.pickerOption,
-                          { borderBottomColor: colors.border },
-                        ]}
-                      >
-                        <Wallet size={15} color={colors.accent} />
-                        <Text style={[styles.pickerOptionText, { color: colors.text }]}>
-                          {acc.name}
-                        </Text>
-                      </TouchableOpacity>
-                    ))
+                {activePicker.type !== 'category'
+                  ? userAccounts.map((acc) => {
+                      const targetPayment = pendingPayments.find((p) => p.id === activePicker.itemId);
+                      const resolved = targetPayment ? resolveCardFields(targetPayment) : null;
+                      const isCurrentSelected =
+                        activePicker.type === 'toWallet'
+                          ? resolved?.toWalletId === acc.id
+                          : resolved?.fromWalletId === acc.id;
+
+                      return (
+                        <TouchableOpacity
+                          key={acc.id}
+                          onPress={() => {
+                            triggerHaptic('selection');
+                            if (activePicker.type === 'fromWallet') {
+                              if (resolved && acc.id === resolved.toWalletId && userAccounts.length > 1) {
+                                const fallbackTo =
+                                  resolved.fromWalletId && resolved.fromWalletId !== acc.id
+                                    ? resolved.fromWalletId
+                                    : userAccounts.find((a) => a.id !== acc.id)?.id || '';
+                                if (fallbackTo) {
+                                  setSelectedToWallets((prev) => ({
+                                    ...prev,
+                                    [activePicker.itemId]: fallbackTo,
+                                  }));
+                                }
+                              }
+                              setSelectedWallets((prev) => ({
+                                ...prev,
+                                [activePicker.itemId]: acc.id,
+                              }));
+                            } else if (activePicker.type === 'toWallet') {
+                              if (resolved && acc.id === resolved.fromWalletId && userAccounts.length > 1) {
+                                const fallbackFrom =
+                                  resolved.toWalletId && resolved.toWalletId !== acc.id
+                                    ? resolved.toWalletId
+                                    : userAccounts.find((a) => a.id !== acc.id)?.id || '';
+                                if (fallbackFrom) {
+                                  setSelectedWallets((prev) => ({
+                                    ...prev,
+                                    [activePicker.itemId]: fallbackFrom,
+                                  }));
+                                }
+                              }
+                              setSelectedToWallets((prev) => ({
+                                ...prev,
+                                [activePicker.itemId]: acc.id,
+                              }));
+                            } else {
+                              setSelectedWallets((prev) => ({
+                                ...prev,
+                                [activePicker.itemId]: acc.id,
+                              }));
+                            }
+                            setActivePicker(null);
+                          }}
+                          style={[
+                            styles.pickerOption,
+                            { borderBottomColor: colors.border },
+                          ]}
+                        >
+                          <Wallet
+                            size={15}
+                            color={
+                              activePicker.paymentType === 'transfer'
+                                ? transferColor
+                                : colors.accent
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.pickerOptionText,
+                              {
+                                color: isCurrentSelected
+                                  ? activePicker.paymentType === 'transfer'
+                                    ? transferColor
+                                    : colors.accent
+                                  : colors.text,
+                                flex: 1,
+                              },
+                            ]}
+                          >
+                            {acc.name}
+                          </Text>
+                          {isCurrentSelected && (
+                            <Check
+                              size={14}
+                              color={
+                                activePicker.paymentType === 'transfer'
+                                  ? transferColor
+                                  : colors.accent
+                              }
+                            />
+                          )}
+                        </TouchableOpacity>
+                      );
+                    })
                   : categories
-                      .filter((c) => c.category_type === activePicker.paymentType)
+                      .filter(
+                        (c) =>
+                          c.category_type ===
+                          (activePicker.paymentType === 'income' ? 'income' : 'expense')
+                      )
                       .map((cat) => (
                         <TouchableOpacity
                           key={cat.id}
@@ -699,6 +1015,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  badgeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    flexWrap: 'wrap',
   },
   badgeWrap: {
     flexDirection: 'row',
@@ -708,6 +1032,20 @@ const styles = StyleSheet.create({
   badgeText: {
     fontSize: 11,
     fontWeight: '700',
+  },
+  typeToggleBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  typeToggleText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.2,
   },
   timeWrap: {
     flexDirection: 'row',
@@ -740,6 +1078,7 @@ const styles = StyleSheet.create({
     fontSize: 17,
     fontWeight: '900',
     letterSpacing: -0.2,
+    fontVariant: ['tabular-nums'],
   },
   pillRow: {
     flexDirection: 'row',

@@ -46,6 +46,8 @@ export interface Transaction {
   settled_account_id?: string; // Wallet used to return or collect debt
   is_settlement?: boolean; // True if this record is a debt settlement offset
   settlement_for_id?: string; // Reference to original debt transaction ID if partial/full settlement
+  skip_from_balance?: boolean; // When converting historical single income -> transfer without changing source wallet balance
+  skip_to_balance?: boolean; // When converting historical single expense -> transfer without changing destination wallet balance
   is_recurring?: boolean; // True if repeats monthly
   recurring_frequency?: 'monthly';
   created_at?: string;
@@ -114,12 +116,13 @@ export interface UserSettings {
   payment_detector_enabled?: boolean;
   payment_detector_mask_lockscreen?: boolean;
   payment_detector_allowed_packages?: string[];
+  self_transfer_identifiers?: string[];
 }
 
 export interface DetectedPayment {
   id: string;
   amount: number; // In rupees, e.g. 250.00
-  type: 'expense' | 'income';
+  type: 'expense' | 'income' | 'transfer';
   merchant: string;
   bankHint: string;
   sourcePackage: string;
@@ -129,6 +132,10 @@ export interface DetectedPayment {
   utr?: string;
   suggestedCategoryId?: string;
   suggestedWalletId?: string;
+  suggestedToWalletId?: string;
+  pairedIds?: string[]; // Native queue IDs merged into a paired cross-account transfer
+  isAutoPaired?: boolean;
+  selfTransferReason?: string;
 }
 
 // React Navigation Types

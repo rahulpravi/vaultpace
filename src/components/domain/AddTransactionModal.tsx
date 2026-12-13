@@ -21,6 +21,7 @@ import {
   getCurrencySymbol,
   sortCategoriesWithOtherLast,
   isOtherCategory,
+  DEFAULT_SELF_TRANSFER_KEYWORDS,
 } from '../../store/useStore';
 import { TransactionType, Transaction } from '../../types';
 import { triggerHaptic } from '../../utils/haptics';
@@ -53,11 +54,14 @@ import { AddCategoryModal } from './AddCategoryModal';
 import { CalendarDatePickerModal } from '../common/CalendarDatePickerModal';
 import { ContactPickerModal } from './ContactPickerModal';
 import { DebtMessageModal, DebtMessageConfig } from './DebtMessageModal';
+import { ConvertToTransferModal } from './ConvertToTransferModal';
+import { findMatchingTransferPair } from '../../services/transferCleanupService';
 import { getCategoryIconComponent } from '../../utils/categoryIcons';
 import {
-  PaymentDetectorNative,
   learnMerchantMapping,
   autoMatchCategoryAndWallet,
+  classifySelfTransferFromItem,
+  cleanupPendingPaymentAfterSave,
 } from '../../services/paymentDetectorService';
 import { syncWidgetsFromStore } from '../../widgets/widgetSync';
 
@@ -70,7 +74,10 @@ interface AddTransactionModalProps {
   initialAmount?: string | number;
   initialNotes?: string;
   initialBankHint?: string;
+  initialFromWalletId?: string;
+  initialToWalletId?: string;
   pendingId?: string;
+  pendingPairedIds?: string[];
   onClose: () => void;
 }
 
@@ -83,12 +90,16 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
   initialAmount,
   initialNotes,
   initialBankHint,
+  initialFromWalletId,
+  initialToWalletId,
   pendingId,
+  pendingPairedIds,
   onClose,
 }) => {
-  const { colors } = useAppTheme();
+  const { colors, isDark } = useAppTheme();
   const accounts = useStore((s) => s.accounts);
   const categories = useStore((s) => s.categories);
+  const transactions = useStore((s) => s.transactions);
   const addTransaction = useStore((s) => s.addTransaction);
   const updateTransaction = useStore((s) => s.updateTransaction);
   const settings = useStore((s) => s.settings);
@@ -147,6 +158,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showContactPicker, setShowContactPicker] = useState(false);
   const [savedDebtMessageConfig, setSavedDebtMessageConfig] = useState<DebtMessageConfig | null>(null);
+  const [showConvertModal, setShowConvertModal] = useState(false);
   const [isRecurring, setIsRecurring] = useState(false);
 
   // Dropdown Picker Sheet Active State: 'fromWallet' | 'toWallet' | 'category' | null
@@ -197,7 +209,23 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
         setSavedDebtMessageConfig(null);
         Keyboard.dismiss();
 
-        if (initialNotes || initialBankHint) {
+        let nextFromId =
+          initialFromWalletId && userAccounts.some((a) => a.id === initialFromWalletId)
+            ? initialFromWalletId
+            : userAccounts[0]?.id || '';
+        let nextToId =
+          initialToWalletId && userAccounts.some((a) => a.id === initialToWalletId)
+            ? initialToWalletId
+            : userAccounts[1]?.id || userAccounts[0]?.id || '';
+
+        if (activeType === 'transfer' && nextFromId && nextFromId === nextToId && userAccounts.length > 1) {
+          nextToId = userAccounts.find((a) => a.id !== nextFromId)?.id || nextToId;
+        }
+
+        if (nextFromId) setSelectedAccountId(nextFromId);
+        if (nextToId) setSelectedToAccountId(nextToId);
+
+        if ((initialNotes || initialBankHint) && !initialFromWalletId && activeType !== 'transfer') {
           autoMatchCategoryAndWallet(
             initialNotes || '',
             initialBankHint || '',
@@ -208,6 +236,28 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
             if (categoryId) setSelectedCategoryId(categoryId);
             if (walletId && userAccounts.some((a) => a.id === walletId)) {
               setSelectedAccountId(walletId);
+            }
+
+            if (pendingId) {
+              const selfIdentifiers =
+                settings?.self_transfer_identifiers ?? DEFAULT_SELF_TRANSFER_KEYWORDS;
+              const selfCheck = classifySelfTransferFromItem(
+                {
+                  merchant: initialNotes || '',
+                  rawTitle: initialNotes || '',
+                  bankHint: initialBankHint || '',
+                  type: activeType === 'income' ? 'income' : 'expense',
+                },
+                walletId,
+                userAccounts,
+                selfIdentifiers
+              );
+              if (selfCheck.isSelfTransfer) {
+                setType('transfer');
+                setSelectedAccountId(selfCheck.fromWalletId);
+                setSelectedToAccountId(selfCheck.toWalletId);
+                setSelectedCategoryId('');
+              }
             }
           });
         } else {
@@ -224,9 +274,13 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
     initialAmount,
     initialNotes,
     initialBankHint,
+    initialFromWalletId,
+    initialToWalletId,
+    pendingId,
     todayStr,
     categories,
     userAccounts,
+    settings?.self_transfer_identifiers,
   ]);
 
   // Synchronize active mode/tab if incoming widget deep link changes initialType while modal is open
@@ -338,6 +392,15 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
     setIsAmountFocused(true);
     setError(null);
     setSelectedCategoryId(getDefaultCategoryIdForType(newType));
+    if (
+      newType === 'transfer' &&
+      selectedAccountId &&
+      selectedAccountId === selectedToAccountId &&
+      userAccounts.length > 1
+    ) {
+      const other = userAccounts.find((a) => a.id !== selectedAccountId);
+      if (other) setSelectedToAccountId(other.id);
+    }
   };
 
   const setQuickDueDate = (days: number) => {
@@ -361,6 +424,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
     setActivePicker(null);
     setIsAmountFocused(true);
     setSavedDebtMessageConfig(null);
+    setShowConvertModal(false);
     Keyboard.dismiss();
   };
 
@@ -379,6 +443,8 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
         transaction_date: selectedDate,
         notes: notes.trim() || undefined,
         to_account_id: type === 'transfer' ? selectedToAccountId : undefined,
+        skip_from_balance: type === 'transfer' ? initialTransaction.skip_from_balance : undefined,
+        skip_to_balance: type === 'transfer' ? initialTransaction.skip_to_balance : undefined,
         contact_name:
           type === 'borrow' || type === 'lend' ? contactName.trim() : undefined,
         contact_phone:
@@ -421,11 +487,10 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
         recurring_frequency: isRecurring ? 'monthly' : undefined,
       });
 
-      // Cleanup pending item from detector queue & learn mapping
-      if (pendingId) {
-        PaymentDetectorNative.removePendingItem(pendingId);
-        useStore.getState().removePendingDetectedPayment(pendingId);
-        if (notes.trim() && finalCategoryId && selectedAccountId) {
+      // Cleanup pending item(s) from detector queue & learn mapping
+      if (pendingId || (pendingPairedIds && pendingPairedIds.length > 0)) {
+        cleanupPendingPaymentAfterSave(pendingId || '', pendingPairedIds);
+        if (type !== 'transfer' && notes.trim() && finalCategoryId && selectedAccountId) {
           learnMerchantMapping(notes.trim(), finalCategoryId, selectedAccountId);
         }
         syncWidgetsFromStore(useStore.getState());
@@ -555,6 +620,19 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
   };
 
   const isDebtType = type === 'borrow' || type === 'lend';
+  const canConvertEditTx =
+    Boolean(initialTransaction) &&
+    (initialTransaction?.transaction_type === 'expense' ||
+      initialTransaction?.transaction_type === 'income') &&
+    !initialTransaction?.is_settlement &&
+    userAccounts.length >= 2;
+
+  const matchingEditPair = useMemo(() => {
+    if (!visible || !canConvertEditTx || !initialTransaction) return null;
+    return findMatchingTransferPair(initialTransaction, transactions, userAccounts);
+  }, [visible, canConvertEditTx, initialTransaction, transactions, userAccounts]);
+
+  const transferAccentColor = isDark ? '#38BDF8' : '#0284C7';
 
   return (
     <Modal visible={visible} animationType="slide" transparent={true} onRequestClose={onClose}>
@@ -647,7 +725,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
               >
                 <ArrowLeftRight
                   size={14}
-                  color={type === 'transfer' ? colors.accent : colors.textMuted}
+                  color={type === 'transfer' ? '#0EA5E9' : colors.textMuted}
                 />
                 <Text
                   style={[
@@ -704,6 +782,24 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
               </TouchableOpacity>
             </ScrollView>
 
+            {/* Transfer Neutral Info Banner */}
+            {type === 'transfer' && (
+              <View
+                style={[
+                  styles.infoBanner,
+                  {
+                    backgroundColor: 'rgba(14, 165, 233, 0.10)',
+                    borderColor: 'rgba(14, 165, 233, 0.28)',
+                  },
+                ]}
+              >
+                <ArrowLeftRight size={15} color="#0EA5E9" />
+                <Text style={[styles.infoBannerText, { color: '#0284C7' }]}>
+                  Self-Transfer updates both wallets safely without affecting Income or Spent.
+                </Text>
+              </View>
+            )}
+
             {/* Debt Banner Explainer */}
             {type === 'borrow' && (
               <View
@@ -755,7 +851,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
               >
                 <Text style={[styles.label, { color: colors.textMuted }]}>
                   {type === 'transfer'
-                    ? 'From Wallet'
+                    ? 'From Account'
                     : type === 'borrow'
                     ? 'Deposit Into'
                     : type === 'lend'
@@ -783,12 +879,15 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
                     <View
                       style={[
                         styles.dropdownIconCircle,
-                        { backgroundColor: colors.accentLight },
+                        {
+                          backgroundColor:
+                            type === 'transfer' ? 'rgba(14, 165, 233, 0.14)' : colors.accentLight,
+                        },
                       ]}
                     >
                       {React.createElement(getAccountIcon(selectedAccount?.account_type), {
                         size: 15,
-                        color: colors.accent,
+                        color: type === 'transfer' ? '#0EA5E9' : colors.accent,
                         strokeWidth: 2.2,
                       })}
                     </View>
@@ -819,7 +918,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
               {/* Dropdown 2: Destination Wallet (Transfer) OR Category (Expense/Income) */}
               {type === 'transfer' ? (
                 <View style={styles.dropdownCol}>
-                  <Text style={[styles.label, { color: colors.textMuted }]}>To Destination</Text>
+                  <Text style={[styles.label, { color: colors.textMuted }]}>To Account</Text>
                   <TouchableOpacity
                     activeOpacity={0.7}
                     onPress={() => {
@@ -839,12 +938,12 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
                       <View
                         style={[
                           styles.dropdownIconCircle,
-                          { backgroundColor: colors.accentLight },
+                          { backgroundColor: 'rgba(14, 165, 233, 0.14)' },
                         ]}
                       >
                         {React.createElement(getAccountIcon(selectedToAccount?.account_type), {
                           size: 15,
-                          color: colors.accent,
+                          color: '#0EA5E9',
                           strokeWidth: 2.2,
                         })}
                       </View>
@@ -927,6 +1026,55 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
                 </View>
               ) : null}
             </View>
+
+            {/* Prominent Historical Convert to Transfer Action in Edit Sheet */}
+            {canConvertEditTx && (
+              <TouchableOpacity
+                activeOpacity={0.78}
+                onPress={() => {
+                  Keyboard.dismiss();
+                  triggerHaptic('light');
+                  setShowConvertModal(true);
+                }}
+                style={[
+                  styles.convertActionCard,
+                  {
+                    backgroundColor: 'rgba(14, 165, 233, 0.10)',
+                    borderColor: 'rgba(14, 165, 233, 0.35)',
+                  },
+                ]}
+              >
+                <View style={styles.convertActionLeft}>
+                  <View
+                    style={[
+                      styles.convertIconWrap,
+                      { backgroundColor: 'rgba(14, 165, 233, 0.18)' },
+                    ]}
+                  >
+                    <ArrowLeftRight size={16} color={transferAccentColor} strokeWidth={2.4} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.convertActionTitle, { color: transferAccentColor }]}>
+                      ↔ Convert to Transfer
+                    </Text>
+                    <Text style={[styles.convertActionSub, { color: colors.textMuted }]} numberOfLines={1}>
+                      {matchingEditPair
+                        ? `Matching ${matchingEditPair.counterpartTx.transaction_type} found on ${
+                            matchingEditPair.sourceTx.id === matchingEditPair.fromTx.id
+                              ? matchingEditPair.toWallet.name
+                              : matchingEditPair.fromWallet.name
+                          } — Tap to merge`
+                        : 'Move between wallets without inflating Income or Spent'}
+                    </Text>
+                  </View>
+                </View>
+                {matchingEditPair && (
+                  <View style={[styles.matchPillBadge, { backgroundColor: transferAccentColor }]}>
+                    <Text style={styles.matchPillBadgeText}>PAIR</Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+            )}
 
             {/* Dynamic Debt Fields: Person / Contact Name & Phone */}
             {isDebtType && (
@@ -1256,6 +1404,8 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
               placeholder={
                 isDebtType
                   ? 'e.g. Terms, reason for loan, repayment plan...'
+                  : type === 'transfer'
+                  ? 'e.g. Self Transfer, ATM Withdrawal, Card Top-up...'
                   : 'e.g. Lunch with friends, groceries...'
               }
               placeholderTextColor={colors.textMuted + '80'}
@@ -1340,9 +1490,11 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
                 <View>
                   <Text style={[styles.pickerTitle, { color: colors.text }]}>
                     {activePicker === 'fromWallet'
-                      ? 'Select Pay From Wallet'
+                      ? type === 'transfer'
+                        ? 'Select From Account'
+                        : 'Select Pay From Wallet'
                       : activePicker === 'toWallet'
-                      ? 'Select Destination Wallet'
+                      ? 'Select To Account'
                       : `Select ${type === 'income' ? 'Income' : 'Expense'} Category`}
                   </Text>
                   <Text style={[styles.pickerSubtitle, { color: colors.textMuted }]}>
@@ -1379,9 +1531,24 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
                         activeOpacity={0.7}
                         onPress={() => {
                           triggerHaptic('selection');
+                          setError(null);
                           if (activePicker === 'fromWallet') {
+                            if (type === 'transfer' && acc.id === selectedToAccountId && userAccounts.length > 1) {
+                              const swapTarget =
+                                selectedAccountId && selectedAccountId !== acc.id
+                                  ? selectedAccountId
+                                  : userAccounts.find((a) => a.id !== acc.id)?.id;
+                              if (swapTarget) setSelectedToAccountId(swapTarget);
+                            }
                             setSelectedAccountId(acc.id);
                           } else {
+                            if (type === 'transfer' && acc.id === selectedAccountId && userAccounts.length > 1) {
+                              const swapTarget =
+                                selectedToAccountId && selectedToAccountId !== acc.id
+                                  ? selectedToAccountId
+                                  : userAccounts.find((a) => a.id !== acc.id)?.id;
+                              if (swapTarget) setSelectedAccountId(swapTarget);
+                            }
                             setSelectedToAccountId(acc.id);
                           }
                           setActivePicker(null);
@@ -1616,6 +1783,18 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = React.mem
           }}
         />
       )}
+
+      {/* Historical Convert to Transfer Modal */}
+      <ConvertToTransferModal
+        visible={showConvertModal}
+        transaction={initialTransaction}
+        onClose={() => setShowConvertModal(false)}
+        onComplete={() => {
+          setShowConvertModal(false);
+          resetForm();
+          onClose();
+        }}
+      />
     </Modal>
   );
 });
@@ -2082,5 +2261,49 @@ const styles = StyleSheet.create({
   addCategoryActionText: {
     fontSize: 13,
     fontWeight: '800',
+  },
+  convertActionCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginTop: 6,
+    marginBottom: 4,
+    gap: 8,
+  },
+  convertActionLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  convertIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  convertActionTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  convertActionSub: {
+    fontSize: 11,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+  matchPillBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  matchPillBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.5,
   },
 });
